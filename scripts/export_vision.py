@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from dataclasses import asdict
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,9 @@ from backend.vision.pipeline import VisionPipeline, WEIGHTS_DIR
 
 
 async def export_observations(video, calibration_path, weights, output):
-    data = json.loads(calibration_path.read_text(encoding="utf-8"))
+    calibration_bytes = calibration_path.read_bytes()
+    data = json.loads(calibration_bytes)
+    calibration_sha256 = sha256(calibration_bytes).hexdigest()
     pipeline = VisionPipeline(
         grid_width=data["grid_width"],
         grid_height=data["grid_height"],
@@ -30,8 +33,9 @@ async def export_observations(video, calibration_path, weights, output):
     try:
         if pipeline.calibration is None:
             raise ValueError("An export needs a camera-bound calibration with measured coverage")
-        if not pipeline.initialize()["loaded"]:
-            raise RuntimeError(f"Could not load the local person detector at {weights}")
+        status = pipeline.initialize()
+        if not status["loaded"]:
+            raise RuntimeError(status["unavailable"]["crowd"])
         capture = await pipeline.open_capture(str(video))
         if capture is None:
             raise ValueError(f"Video could not be opened: {video}")
@@ -39,6 +43,8 @@ async def export_observations(video, calibration_path, weights, output):
         def write_observation(frame):
             output.write(json.dumps({
                 "timestamp_sec": frame.captured_at,
+                "camera_id": frame.camera_id,
+                "calibration_sha256": calibration_sha256,
                 "people": [asdict(person) for person in frame.people],
             }, allow_nan=False) + "\n")
 
@@ -62,7 +68,7 @@ def export_mot(images, weights, output):
 
     worker = YOLOWorker(str(weights), "mot_export", classes=[0], track=True)
     if not worker.load():
-        raise RuntimeError(f"Could not load the local person detector at {weights}")
+        raise RuntimeError(worker.load_error or f"Could not load the local person detector at {weights}")
     tracks = {}
     next_id = 1
     for frame_number, path in frames:

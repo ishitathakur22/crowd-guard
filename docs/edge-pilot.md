@@ -51,6 +51,8 @@ CROWDGUARD_PILOT=1 ENABLE_VISION=1 YOLO_AUTOINSTALL=False \
 
 Open the local dashboard and record the camera ID, source, resolution, calibration revision, venue layout, model versions and measured coverage used during the trial. Check camera-backed operations in shadow mode. Record proposed gate actions alongside staff observations for later review.
 
+If startup reports a missing or incompatible `lap` installation, provision the pinned edge dependencies in the Python environment that runs CrowdGuard. The tracked pipeline checks this dependency before it opens the camera. An external capture adapter with its own tracker can still submit calibrated observations.
+
 ## Calibrate a fixed camera
 
 Submit measured floor correspondences to `POST /api/vision/calibration` while capture is stopped. Send the source's `camera_id` and capture `frame_size` as `[width, height]`. Pair at least four `reference_points_img` in pixels with their `reference_points_grid` on the venue's one-metre grid. Set `coverage_polygon_grid` to the visible floor boundary, keeping all vertices inside the declared camera view.

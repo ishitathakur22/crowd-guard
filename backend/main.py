@@ -470,7 +470,7 @@ async def start_vision_pipeline(request: CameraStartRequest | None = None):
         vision_pipeline.set_source(0)
         result = await asyncio.to_thread(vision_pipeline.initialize)
         if not result["loaded"]:
-            return {"status": "error", "detail": "Person detector could not be loaded", **result}
+            return {"status": "error", "detail": result["unavailable"]["crowd"], **result}
         cap = await vision_pipeline.open_capture(0)
         if cap is None:
             return {"status": "error", "detail": "Camera could not be opened", **result}
@@ -507,7 +507,7 @@ async def scan_video(request: VideoScanRequest):
             return {"status": "error", "detail": "Capture is still stopping"}
         result = await asyncio.to_thread(vision_pipeline.initialize)
         if not result["loaded"]:
-            return {"status": "error", "detail": "Person detector could not be loaded", **result}
+            return {"status": "error", "detail": result["unavailable"]["crowd"], **result}
         sim_engine.clear_observation()
         vision_pipeline.prepare()
         vision_task = asyncio.create_task(vision_pipeline.scan_videos(paths, request.camera_id))

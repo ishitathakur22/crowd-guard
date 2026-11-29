@@ -22,6 +22,7 @@ are annotated throughout the scene. Tracking loss and clip end are missing data.
 
 import argparse
 from dataclasses import asdict, dataclass, replace
+from hashlib import file_digest
 import json
 import math
 from pathlib import Path
@@ -47,7 +48,7 @@ from backend.physics_parameters import DEFAULT_SFM, SFMParameters  # noqa: E402
 from backend.rng import DEFAULT_SEED, Rng  # noqa: E402
 
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 BODY_RADIUS_M = 0.30
 EXIT_RADIUS_M = 0.50
 SEARCH_BOUNDS = {
@@ -58,6 +59,7 @@ SEARCH_BOUNDS = {
     "desired_speed_std": (0.0, 0.45),
 }
 CONTACT_BOUNDS = {"k": (1000.0, 8000.0), "kappa": (1000.0, 14000.0)}
+ANGULAR_BOUNDS = {"rear_force_weight": (0.0, 1.0)}
 
 
 @dataclass(frozen=True)
@@ -221,8 +223,8 @@ def _training_error(scenes, parameters):
     return sum(row["ade_m"] * row["matched_samples"] for row in totals) / count
 
 
-def _fit(scenes, seed, iterations, fit_contact):
-    bounds = SEARCH_BOUNDS
+def _fit(scenes, seed, iterations, fit_contact, fit_angular=False):
+    bounds = SEARCH_BOUNDS | ANGULAR_BOUNDS if fit_angular else SEARCH_BOUNDS
     if fit_contact:
         # Contact forces cannot be separated from trajectory noise in unannotated scenes.
         supported = any(
@@ -258,13 +260,15 @@ def _fit(scenes, seed, iterations, fit_contact):
 
 
 def fit_and_evaluate(scenes, *, seed, horizon_seconds, window_limit, iterations,
-                     fit_contact=False):
+                     fit_contact=False, fit_angular=False):
     searched = SEARCH_BOUNDS | CONTACT_BOUNDS if fit_contact else SEARCH_BOUNDS
+    if fit_angular:
+        searched = searched | ANGULAR_BOUNDS
     if not all(any(scene.split == split for scene in scenes) for split in ("train", "test")):
         raise ValueError("supply distinct training and held-out test scenes")
     train = [(scene, _prepare_scene(scene, horizon_seconds, window_limit, seed))
              for scene in scenes if scene.split == "train"]
-    parameters, train_default, train_fit, evaluations = _fit(train, seed, iterations, fit_contact)
+    parameters, train_default, train_fit, evaluations = _fit(train, seed, iterations, fit_contact, fit_angular)
     held_out = {}
     for scene in scenes:
         if scene.split != "test":
@@ -290,6 +294,7 @@ def fit_and_evaluate(scenes, *, seed, horizon_seconds, window_limit, iterations,
             "exit_radius_m": EXIT_RADIUS_M,
             "protocol": "Open-loop forecasts seeded from tracks already visible at each cut",
             "contact_parameters": "estimated" if fit_contact else "held at default",
+            "rear_force_weight": "estimated" if fit_angular else "held at default",
         },
     }
 
@@ -304,6 +309,8 @@ def main():
     parser.add_argument("--window-limit", type=int, default=16, help="Maximum cuts per scene")
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--fit-contact", action="store_true")
+    parser.add_argument("--fit-angular", action="store_true",
+                        help="Estimate the rear social-force weight on the training scenes")
     parser.add_argument("--reuse", action="store_true", help="Reuse an exact matching report")
     args = parser.parse_args()
     if not math.isfinite(args.horizon_seconds) or args.horizon_seconds <= 0:
@@ -318,13 +325,18 @@ def main():
             "window_limit": args.window_limit,
             "iterations": args.iterations,
             "fit_contact": args.fit_contact,
+            "fit_angular": args.fit_angular,
         }
         provenance = {
             "version": FORMAT_VERSION,
             "options": options,
             "scenes": [{"id": s.scene_id, "split": s.split, "source": s.source,
-                        "fingerprint": s.fingerprint} for s in scenes],
+                        "fingerprint": s.fingerprint, "observed_frames": len(s.frames),
+                        "maximum_people_per_frame": max(map(len, s.frames.values()))}
+                       for s in scenes],
         }
+        with args.manifest.open("rb") as source:
+            provenance["manifest_sha256"] = file_digest(source, "sha256").hexdigest()
         if args.reuse and args.output.is_file():
             try:
                 cached = json.loads(args.output.read_text(encoding="utf-8"))

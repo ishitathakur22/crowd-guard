@@ -27,14 +27,20 @@ def fingerprint(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def load_frames(path):
+def load_frames(path, *, expected_camera=None, expected_calibration_sha256=None, provenance=None):
     """Read increasing media timestamps and metre-grid positions from JSONL."""
     frames = {}
+    source = None
     with Path(path).open(encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
                 continue
             entry = json.loads(line)
+            camera = entry.get("camera_id")
+            revision = entry.get("calibration_sha256")
+            if frames and source != (camera, revision):
+                raise ValueError(f"{path} contains multiple cameras or calibrations")
+            source = (camera, revision)
             timestamp = float(entry["timestamp_sec"])
             if not isfinite(timestamp) or timestamp < 0 or (frames and timestamp <= next(reversed(frames))):
                 raise ValueError(f"{path} needs finite, increasing timestamps in seconds")
@@ -44,6 +50,13 @@ def load_frames(path):
             frames[timestamp] = people
     if not frames:
         raise ValueError(f"{path} contains no frames")
+    if expected_calibration_sha256 is not None and source != (None, None):
+        if source != (expected_camera, expected_calibration_sha256):
+            raise ValueError(f"{path} was exported with a different camera calibration")
+    if provenance is not None:
+        provenance.update(camera_id=source[0], calibration_sha256=source[1],
+                          calibration_verified=expected_calibration_sha256 is not None
+                          and source == (expected_camera, expected_calibration_sha256))
     return frames
 
 
@@ -105,6 +118,29 @@ def _score(predicted, actual, current_truth, coverage, neighborhood):
         "missed_alert_cells": int((~forecast_breach & actual_breach).sum()),
         "false_alert_cells": int((forecast_breach & ~actual_breach).sum()),
     }
+
+
+def summarize_horizon(entries):
+    summary = {"paired_samples": len(entries)}
+    for metric in ("density_mae_people_m2", "occupancy_error_people"):
+        if not entries:
+            summary[metric] = None
+            continue
+        model = float(np.mean([row["model"][metric] for row in entries]))
+        persistence = float(np.mean([row["persistence"][metric] for row in entries]))
+        summary[metric] = {
+            "model": model,
+            "persistence": persistence,
+            "skill_vs_persistence": 1 - model / persistence if persistence > 0 else None,
+        }
+    for estimator in ("model", "persistence"):
+        summary[f"{estimator}_breaches"] = {
+            "paired_samples": sum("observed_breach_cells" in row[estimator] for row in entries),
+            **{metric: sum(row[estimator].get(metric, 0) for row in entries)
+               for metric in ("observed_breach_cells", "true_alert_cells",
+                              "missed_alert_cells", "false_alert_cells")},
+        }
+    return summary
 
 
 def score_advisories(warnings, neighborhood, first_breach, fully_sampled):
@@ -178,6 +214,7 @@ def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
                            if current_truth is not None else np.zeros_like(coverage))
         matched = 0
         for horizon in sorted(forecast):
+            issued |= neighborhood & initially_clear & (local_density(forecast[horizon]) >= PILEUP_DENSITY)
             at = nearest_timestamp(truth_times, cut + horizon, tolerance)
             if at is None:
                 continue
@@ -185,7 +222,6 @@ def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
             reference = count_grid(truth_frames[at], coverage)
             actual_breach = neighborhood & initially_clear & (local_density(reference) >= PILEUP_DENSITY)
             first_breach[actual_breach] = np.minimum(first_breach[actual_breach], at - cut)
-            issued |= neighborhood & initially_clear & (local_density(forecast[horizon]) >= PILEUP_DENSITY)
             if horizon not in horizons:
                 continue
             report = {
@@ -198,15 +234,19 @@ def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
             results[str(int(horizon))].append(report)
         if current_truth is not None and matched:
             occurred = np.isfinite(first_breach)
+            fully_sampled = matched == len(forecast)
+            unmatched = int((issued & ~occurred).sum())
             warning_results.append({
                 "cut_sec": cut,
                 "matched_future_samples": matched,
+                "requested_future_samples": len(forecast),
                 "observed_breach_cells": int(occurred.sum()),
                 "missed_cells": int((occurred & ~issued).sum()),
-                "false_alert_cells": int((issued & ~occurred).sum()),
+                "false_alert_cells": unmatched if fully_sampled else None,
+                "unverified_alert_cells": 0 if fully_sampled else unmatched,
                 "lead_times_sec": first_breach[occurred & issued].tolist(),
                 "operator_advisories": score_advisories(
-                    engine.forecast_warnings, neighborhood, first_breach, matched == len(forecast)
+                    engine.forecast_warnings, neighborhood, first_breach, fully_sampled
                 ),
             })
     return {
@@ -217,6 +257,7 @@ def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
         "requested_cuts": len(cuts),
         "headcounts_at_cuts": headcounts,
         "observations_per_horizon": {key: len(entries) for key, entries in results.items()},
+        "summary_by_horizon_sec": {key: summarize_horizon(entries) for key, entries in results.items()},
         "by_horizon_sec": results,
         "forecast_cells_by_cut": warning_results,
         "lead_time_basis": "seconds from the cut to the first annotated breach at a forecast sample",
@@ -258,8 +299,12 @@ def main():
     if args.out.resolve() in {path.resolve() for path in inputs.values() if path is not None}:
         parser.error("write the report to a separate path")
     venue = VenueLayout.load(args.venue)
-    frames = load_frames(args.camera)
     calibration = json.loads(args.coverage.read_text(encoding="utf-8"))
+    camera_id = calibration.get("camera_id") if isinstance(calibration, dict) else None
+    provenance = {}
+    frames = load_frames(args.camera, expected_camera=camera_id,
+                         expected_calibration_sha256=fingerprint(args.coverage) if camera_id else None,
+                         provenance=provenance)
     if isinstance(calibration, dict):
         if (calibration.get("grid_width"), calibration.get("grid_height")) != (venue.width, venue.height):
             parser.error("calibration grid dimensions must match the venue")
@@ -269,6 +314,7 @@ def main():
     report = evaluate(venue, frames, load_frames(args.truth), polygon, args.cuts,
                       args.horizons, args.step, args.tolerance, args.seed, arrivals)
     report["reference_label"] = args.reference_label
+    report["detector_export"] = provenance
     report["inputs_sha256"] = {name: fingerprint(path) for name, path in inputs.items() if path}
     if args.gate_counts:
         windows = json.loads(args.gate_counts.read_text(encoding="utf-8"))

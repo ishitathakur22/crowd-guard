@@ -45,7 +45,9 @@ import numpy as np
 from typing import List, Tuple, Dict
 
 from .models import Agent, Point, AGENT_PROFILES
-from .physics_parameters import DEFAULT_SFM, INTERACTION_CUTOFF, SFMParameters
+from .physics_parameters import (
+    DEFAULT_SFM, INTERACTION_CUTOFF, SFMParameters, angular_repulsion_weight,
+)
 from .rng import Rng
 
 #: Cell size for the neighbour search. At least the cutoff, so a 3x3 window of
@@ -150,6 +152,7 @@ class SocialForceModel:
         self.B = parameters.B
         self.k = parameters.k
         self.kappa = parameters.kappa
+        self.rear_force_weight = parameters.rear_force_weight
 
         self.grid_width = grid_width
         self.grid_height = grid_height
@@ -205,9 +208,14 @@ class SocialForceModel:
         delta = target[act] - pos[act]
         dist = np.linalg.norm(delta, axis=1)
         moving = dist > 0.1
+        heading = None
+        if self.rear_force_weight < 1:
+            heading = np.zeros_like(pos)
         if moving.any():
             idx = act[moving]
             e = delta[moving] / dist[moving, None]
+            if heading is not None:
+                heading[idx] = e
             v_desired = speed[idx, None] * e
             forces[idx] += (mass[idx, None] / self.tau) * (v_desired - vel[idx])
 
@@ -230,7 +238,10 @@ class SocialForceModel:
                 n_ij = d_ij / safe[:, None]
 
                 # Exponential social repulsion
-                f_rep = (self.A * np.exp((r_ij - d) / self.B))[:, None] * n_ij
+                repulsion = self.A * np.exp((r_ij - d) / self.B)
+                if heading is not None:
+                    repulsion *= self._perception(heading[ai], n_ij)
+                f_rep = repulsion[:, None] * n_ij
 
                 # Body compression acts along the normal; friction acts along the
                 # tangent. They cannot be folded into one scalar times n_ij.
@@ -272,25 +283,27 @@ class SocialForceModel:
                 r_radius = 0.3
                 diff = pos[act][:, None, :] - rp[None, :, :]
                 d = np.linalg.norm(diff, axis=2)
-                r_ij = radius[act][:, None] + r_radius
 
-                coincident = d < 0.05
+                coincident = np.count_nonzero(d < 0.05, axis=1)
                 if coincident.any():
-                    rows = np.nonzero(coincident.any(axis=1))[0]
+                    rows = np.flatnonzero(coincident)
                     angles = ((act[rows].astype(np.int64) * 2654435761) % 1000) / 1000.0 * 2 * np.pi
                     forces[act[rows]] += np.stack(
                         (np.cos(angles), np.sin(angles)), axis=1
-                    ) * 200.0
+                    ) * (200.0 * coincident[rows, None])
 
                 near = (d < INTERACTION_CUTOFF) & (d >= 0.05)
                 if near.any():
                     rows, cols = np.nonzero(near)
                     n_ij = diff[rows, cols] / d[rows, cols][:, None]
                     dd = d[rows, cols]
-                    rr = r_ij[rows, cols]
+                    rr = radius[act[rows]] + r_radius
                     ov = rr - dd
                     # Real agents get a stronger repulsion: they are ground truth.
-                    f = (self.A * 1.2 * np.exp((rr - dd) / self.B))[:, None] * n_ij
+                    repulsion = self.A * 1.2 * np.exp((rr - dd) / self.B)
+                    if heading is not None:
+                        repulsion *= self._perception(heading[act[rows]], n_ij)
+                    f = repulsion[:, None] * n_ij
                     contact = ov > 0
                     if contact.any():
                         f[contact] += (self.k * ov[contact])[:, None] * n_ij[contact]
@@ -304,6 +317,13 @@ class SocialForceModel:
         self._apply_wall_forces(forces, pos, radius, act)
 
         return forces
+
+    def _perception(self, heading, outward):
+        # Apply directional attention only to the social force. Contact remains
+        # physical in every direction. With no goal heading, use full repulsion.
+        cosine = np.clip(-np.einsum("ij,ij->i", heading, outward), -1.0, 1.0)
+        weight = angular_repulsion_weight(cosine, self.rear_force_weight)
+        return np.where(heading.any(axis=1), weight, 1.0)
 
     def _apply_wall_forces(self, forces, pos, radius, act):
         """Repel agents from wall cells in their 3x3 neighbourhood, vectorised."""

@@ -81,6 +81,96 @@ positions have stable IDs. Venue replay against independent annotations uses
 
 ---
 
+## Short-horizon forecast recalibration
+
+The continuum forecast drains the synthetic hotspot faster than the simulation.
+The experimental `causal_trend` comparator averages the recent spatial density
+and estimates the change in total occupancy from two trailing 30-second windows.
+It projects that change with a 180-second exponential decay and limits the
+multiplier to 0.5–2.0. Insufficient or stale history falls back to the cut
+density. Every input sample is at or before the cut. The live engine continues
+to use continuum forecasting.
+
+Seed 1337 and the archived scenes are development data. Separate recordings
+used seeds 20270117 for default and 20270203 for hotspot with fixed cuts at
+60, 120 and 180 seconds. All comparisons below pair the same three cuts with
+60-, 120- and 180-second forecasts, giving nine rows per scene. Rows share an
+underlying recording, so the averages describe these replays rather than
+independent trials. Each entry is all-cell, busy-cell and local-density MAE in
+people/m². Busy cells have at least 0.5 people/m² in the reference and local
+density uses the radius-one mean.
+
+| Replay | Continuum | Causal trend | Persistence |
+|---|---:|---:|---:|
+| Default development | 0.077 / 0.988 / 0.055 | 0.091 / 0.781 / 0.062 | 0.097 / 0.774 / 0.070 |
+| Hotspot development | 0.565 / 1.440 / 0.495 | 0.320 / 0.704 / 0.177 | 0.339 / 0.767 / 0.180 |
+| Default holdout | 0.066 / 0.950 / 0.049 | 0.078 / 0.852 / 0.052 | 0.087 / 0.764 / 0.061 |
+| Hotspot holdout | 0.469 / 1.294 / 0.384 | 0.385 / 0.745 / 0.255 | 0.386 / 0.787 / 0.237 |
+
+The hotspot holdout shows lower busy-cell error with the trend forecast. Its
+local-density error is higher than persistence, and persistence has the lowest
+busy-cell error on both default replays. The holdout supports comparisons
+through 180 seconds.
+
+The original 10-minute development hotspot had 271 new breach cell-cut pairs
+at the minute samples. Continuum missed all 271. Trend matched 66, missed 205
+and flagged 97 additional cells. No new hotspot breaches appeared at the
+holdout's minute samples. Checking the native 0.5-second recording detected
+47 new cell-cut crossings in that holdout. Trend matched four, missed 43 and
+flagged 16 additional cells. Continuum and persistence missed all 47. This
+counts spatial matches per cut. Forecast time of arrival is scored separately
+from whether the right cell was identified. These mixed synthetic results
+support keeping trend as an offline comparator for venue validation.
+
+To regenerate the reserved replays and reports, use a directory separate
+from the archived benchmarks.
+
+```bash
+python scripts/record_trajectory.py --scenario default --seed 20270117 --cuts 60 120 180 --horizon-minutes 3 --out .venv/forecast-holdout
+python scripts/record_hotspot.py --seed 20270203 --cuts 60 120 180 --minutes 6 --horizon-minutes 3 --out .venv/forecast-holdout
+python scripts/eval_forecast.py --replay-dir .venv/forecast-holdout --out .venv/forecast-reports --scenario default --model continuum --partition holdout --label default-continuum --max-offset-sec 180
+python scripts/eval_forecast.py --replay-dir .venv/forecast-holdout --out .venv/forecast-reports --scenario default --model causal_trend --partition holdout --label default-trend --max-offset-sec 180
+python scripts/eval_forecast.py --replay-dir .venv/forecast-holdout --out .venv/forecast-reports --scenario hotspot --model continuum --partition holdout --label hotspot-continuum --max-offset-sec 180
+python scripts/eval_forecast.py --replay-dir .venv/forecast-holdout --out .venv/forecast-reports --scenario hotspot --model causal_trend --partition holdout --label hotspot-trend --max-offset-sec 180
+```
+
+Use `--replay-dir benchmarks --partition development` for the archived
+scenes. Omit the maximum offset to reproduce the original 10- and 15-minute
+development scores. Each report records checksums, matched sample counts and
+both breach protocols.
+
+## Controlled speed–density calibration
+
+The original transient experiment launches the crowd from one side and samples
+the moving, draining group. It still measures a 0.012 m/s speed drop with
+default parameters, versus 0.409 m/s on the Weidmann curve. The controlled
+experiment measures signed forward displacement and occupancy in a fixed
+corridor section after warm-up. We fit repulsion range `B` and the weight
+applied to social repulsion behind each agent. Contact forces retain their
+original parameters.
+
+The candidate selected on the 5 m training corridor uses `B=0.18` and
+`rear_force_weight=0.75`. Both held-out corridor runs pass the original
+speed-drop criterion. RMSE to Weidmann is in metres per second.
+
+| Corridor | Seed | Default RMSE | Candidate RMSE |
+|---|---:|---:|---:|
+| 5 m training corridor | 1337 | 0.440 | 0.082 |
+| 4 m holdout corridor | 2027 | 0.425 | 0.062 |
+| 6 m holdout corridor | 721 | 0.411 | 0.091 |
+
+```bash
+python scripts/eval_fundamental.py --protocol legacy --profile default --strict --out .venv/fundamental-results
+python scripts/eval_fundamental.py --fit-corridor --strict --out .venv/fundamental-results
+```
+
+The legacy strict command exits with status 1 and preserves the original
+failure. The controlled fit reports performance on both holdout widths.
+The live engine retains its existing physics defaults. The candidate's results
+describe simulated corridors scored against the reference curve.
+
+---
+
 ## 1. Latency
 
 Seed 1337, Python 3.12.10, Windows.

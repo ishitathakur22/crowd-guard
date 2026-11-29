@@ -44,7 +44,8 @@ async def verify_server(port: int) -> None:
 async def main() -> None:
     os.environ["ENABLE_VISION"] = "0"
     os.environ["CROWDGUARD_PILOT"] = "0"
-    for name in ("CROWD_VENUE_LAYOUT", "CROWD_GATE_ARRIVALS", "CROWDGUARD_VISION_TOKEN"):
+    for name in ("CROWD_VENUE_LAYOUT", "CROWD_GATE_ARRIVALS", "CROWD_SFM_PROFILE",
+                 "CROWDGUARD_VISION_TOKEN"):
         os.environ.pop(name, None)
     config = uvicorn.Config(
         "backend.main:app",

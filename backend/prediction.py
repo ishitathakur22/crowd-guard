@@ -29,8 +29,9 @@ second and can run inside a thread executor without stalling the event loop.
 """
 
 import heapq
+import math
 import numpy as np
-from typing import List, Optional
+from typing import Iterable, List, Optional
 
 from .models import (
     Agent, Point, PredictionSnapshot, HazardZone, ZoneDensity,
@@ -45,6 +46,12 @@ from .rng import Rng
 # (severe congestion, body contact). The early-warning list flags any zone the
 # forecast expects to reach this within the horizon.
 PILEUP_DENSITY = 2.17
+
+# Experimental density-history comparator. The windows and decay are fixed
+# across scenes. A trend over a minute is weak evidence for a minute-scale
+# change and progressively weaker evidence several minutes into the future.
+TREND_WINDOW_SEC = 30.0
+TREND_DECAY_SEC = 180.0
 
 # 8-connected neighbourhood, used for the exit potential and its descent field.
 _NEIGHBOURS8 = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
@@ -89,6 +96,7 @@ class PredictionEngine:
         #  "particles" - the original per-agent clone. Kept because it is the model
         #                the continuum version replaced, and because it is still
         #                useful to compare against.
+        #  "causal_trend" - experimental benchmark of recent density history.
         #
         # Evidence for the default: on recorded trajectories the particle clone
         # predicted a population of 552 where the truth plateaued at 351. Agents
@@ -188,8 +196,13 @@ class PredictionEngine:
         arrival_start_sec: Optional[float] = None,
         allow_demo_arrivals: bool = True,
         allow_measured_arrivals: bool = True,
+        density_history: Optional[Iterable[tuple[float, np.ndarray]]] = None,
     ) -> List[PredictionSnapshot]:
-        """Run a simulated forecast or seed the continuum directly from counts."""
+        """Run a forecast from agents or a density grid.
+
+        The experimental trend model also accepts timestamped counts up to the
+        cut. It estimates net population change from that history directly.
+        """
         self.exceedance = None
         self.final_sigma = None
         if initial_density is not None:
@@ -197,12 +210,67 @@ class PredictionEngine:
             if (initial_density.shape != (self.height, self.width)
                     or not np.isfinite(initial_density).all() or (initial_density < 0).any()):
                 raise ValueError("initial_density must be a finite nonnegative venue grid")
+        if self.spatial_model == "causal_trend":
+            free = ~self._build_wall_mask(grid)
+            if initial_density is None:
+                initial_density = self.density_analyzer.compute_raw_density(
+                    [a for a in agents if a.status != "arrived"]
+                )
+            return self._forecast_causal_trend(free, initial_density, sim_time_sec, density_history)
         options = {"initial_density": initial_density, "arrival_start_sec": arrival_start_sec,
                    "allow_demo_arrivals": allow_demo_arrivals,
                    "allow_measured_arrivals": allow_measured_arrivals}
         if self.ensemble_replicates and self.ensemble_replicates > 1:
             return self._forecast_ensemble(agents, grid, walls, gates, exits, sim_time_sec, **options)
         return self._run_once(agents, grid, walls, gates, exits, sim_time_sec, **options)
+
+    def _forecast_causal_trend(self, free, seed, cut_sec, history):
+        """Preserve the recent spatial distribution and extrapolate net occupancy."""
+        recent, relative_rate = self._trailing_occupancy(free, seed, cut_sec, history)
+        grids, snapshots = [], []
+        step = max(1, int(self.snapshot_interval_sec / self.sim_dt))
+        sample_count = min(self.max_snapshots, int(self.horizon_minutes * 60 / self.sim_dt) // step)
+        for i in range(1, sample_count + 1):
+            offset = i * step * self.sim_dt
+            exposure = -TREND_DECAY_SEC * math.expm1(-offset / TREND_DECAY_SEC)
+            multiplier = min(2.0, max(0.5, 1.0 + exposure * relative_rate))
+            field = recent * multiplier
+            grids.append((offset, field))
+            snapshots.append(self._snapshot_from_density(field, offset))
+        self._build_eta_maps(grids, cut_sec)
+        self.last_forecast_grids = grids
+        return snapshots
+
+    def _trailing_occupancy(self, free, seed, cut_sec, history):
+        windows = [[], []]
+        previous = -math.inf
+        if history is not None:
+            for stamp, field in history:
+                if not math.isfinite(stamp) or stamp <= previous or stamp > cut_sec:
+                    raise ValueError("density history needs ordered timestamps at or before the cut")
+                previous = stamp
+                age = cut_sec - stamp
+                if age >= 2 * TREND_WINDOW_SEC:
+                    continue
+                field = np.asarray(field, dtype=np.float64)
+                if field.shape != free.shape or not np.isfinite(field).all() or (field < 0).any():
+                    raise ValueError("density history requires finite nonnegative venue grids")
+                window = int(age >= TREND_WINDOW_SEC)
+                windows[window].append((stamp, np.where(free, field, 0.0)))
+        # Require each window to span at least half its duration before
+        # interpreting a two-window difference as a trend. Also require a
+        # recent sample so a frozen stream does not project old crowd growth.
+        if (any(len(rows) < 2 or rows[-1][0] - rows[0][0] < TREND_WINDOW_SEC / 2 for rows in windows)
+                or cut_sec - windows[0][-1][0] > TREND_WINDOW_SEC / 6):
+            return np.where(free, seed, 0.0), 0.0
+
+        recent, earlier = (np.mean([field for _, field in rows], axis=0) for rows in windows)
+        centres = [np.mean([stamp for stamp, _ in rows]) for rows in windows]
+        recent_people = recent.sum()
+        if recent_people == 0:
+            return recent, 0.0
+        relative_rate = (recent_people - earlier.sum()) / ((centres[0] - centres[1]) * recent_people)
+        return recent, relative_rate
 
     # ─────────────────────────────────────────────
     # CONTINUUM FORECAST

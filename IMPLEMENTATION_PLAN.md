@@ -6,6 +6,16 @@
 
 ## Implementation status
 
+### Recalibration follow-up
+
+- The controlled speed–density fit selected `B=0.18` m and rear social-force weight `0.75`. On the two held-out corridor simulations, RMSE against Weidmann fell from 0.425 to 0.062 m/s and from 0.411 to 0.091 m/s. The original transient diagnostic still exposes the legacy default's 0.012 m/s speed drop against the 0.409 m/s reference. Use the corridor candidate for offline evaluation.
+- The offline history trend lowered held-out hotspot busy-cell error to 0.745 people/m² from 1.294 for continuum and 0.787 for persistence. It matched 4 of 47 new cell-cut breaches in the native replay and produced 16 false breach cells. Persistence beat trend on the default holdout and on hotspot local-density error. [Benchmark protocols and results](benchmarks/README.md)
+- The Lyon preview fit used measured tracks from six sites and held out three transport sites. The fitted model scored 0.382 m sample-weighted ADE, compared with 0.345 m for default physics and 0.167 m for constant velocity. The preview rows show individual motion, so interaction calibration still needs the full location files. [Venue validation](docs/venue-validation.md)
+- A local Chrome run verified calibrated HTTP observations through both maps, including occupancy dropping to zero, stale expiry, recovery and explicit disconnect. The local YOLOv8n checkpoint ran offline in CPU detection mode. The RTX 4050 is visible to the NVIDIA driver. Physical camera capture, CUDA inference and ByteTrack remain open in the working Python environment.
+- The integrated suite passed 185 tests on Python 3.13.14. The legacy strict speed–density diagnostic is available separately from the held-out corridor regression.
+
+### Single-camera pilot implementation
+
 - Replay now restores recorded geometry and actual cut times. The corrected synthetic hotspot result shows a busy-cell MAE of 1.496 for the continuum forecast and 0.963 for persistence, with 271 new breach cells missed. Reproduction commands are in [the benchmark history](benchmarks/README.md).
 - Calibrated single-camera input, offline export, observed-density forecasting, dashboard coverage and shadow controls are implemented. Use [the venue validation guide](docs/venue-validation.md) to run a replay against independent annotations and [the edge pilot runbook](docs/edge-pilot.md) to exercise stream recovery.
 - Shared physics parameters and the trajectory fitter are implemented. The default physics still fails the speed–density check on the original four-crowd-size protocol. Measured trajectories and held-out scenes are required for a real refit. The local Python 3.12 virtual environment could not launch, so tests ran on Python 3.13.14.

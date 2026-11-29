@@ -82,12 +82,15 @@ def test_cli_writes_and_reuses_report(tmp_path, monkeypatch, capsys):
     manifest = _manifest(tmp_path)
     output = tmp_path / "report.json"
     args = [str(manifest), "--output", str(output), "--iterations", "1",
-            "--window-limit", "2", "--horizon-seconds", "1"]
+            "--window-limit", "2", "--horizon-seconds", "1", "--fit-angular"]
     monkeypatch.setattr(sys, "argv", ["fit_sfm.py", *args])
     fit_sfm.main()
     first = output.read_bytes()
     result = json.loads(first)
     assert [scene["split"] for scene in result["provenance"]["scenes"]] == ["train", "test"]
+    assert len(result["provenance"]["manifest_sha256"]) == 64
+    assert result["provenance"]["options"]["fit_angular"]
+    assert result["search_bounds"]["rear_force_weight"] == [0.0, 1.0]
 
     monkeypatch.setattr(sys, "argv", ["fit_sfm.py", *args, "--reuse"])
     fit_sfm.main()

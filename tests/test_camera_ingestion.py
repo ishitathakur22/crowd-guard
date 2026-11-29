@@ -186,7 +186,33 @@ def test_boxes_are_read_from_named_yolo_fields():
     assert results[0]["center"] == [5, 14]
 
 
+def test_missing_tracker_reports_preflight_error_without_opening_camera(camera, monkeypatch):
+    from backend.vision import models
+
+    pipeline, _ = camera
+    pipeline.workers = {"crowd": pipeline.workers["crowd"]}
+    monkeypatch.setattr(main, "vision_pipeline", pipeline)
+    monkeypatch.setattr(main, "vision_task", None)
+    monkeypatch.setattr(main, "ENABLE_VISION", True)
+
+    def missing_lap(name):
+        assert name == "lap"
+        raise ImportError("missing test dependency")
+
+    async def unexpected_capture(_source):
+        pytest.fail("camera opened before tracking dependencies were ready")
+
+    monkeypatch.setattr(models, "import_module", missing_lap)
+    monkeypatch.setattr(pipeline, "open_capture", unexpected_capture)
+    local = TestClient(main.app, client=("127.0.0.1", 5000))
+    result = local.post("/api/vision/start").json()
+    assert result["status"] == "error"
+    assert result["detail"] == "ByteTrack requires a compatible lap installation"
+
+
 def test_offline_export_reuses_calibrated_frames(camera, monkeypatch, tmp_path):
+    from hashlib import sha256
+
     camera, _ = camera
     capture = FixtureCapture()
     camera.workers = {"crowd": FixtureWorker()}
@@ -203,6 +229,9 @@ def test_offline_export_reuses_calibrated_frames(camera, monkeypatch, tmp_path):
     ))
     first, second = map(json.loads, output.getvalue().splitlines())
     assert [first["timestamp_sec"], second["timestamp_sec"]] == [0, 0.04]
+    assert first["camera_id"] == "west" and second["camera_id"] == "west"
+    assert first["calibration_sha256"] == sha256(camera.CALIBRATION_FILE.read_bytes()).hexdigest()
+    assert second["calibration_sha256"] == first["calibration_sha256"]
     assert first["people"][0]["track_id"] == "p1"
     assert second["people"] == []
 

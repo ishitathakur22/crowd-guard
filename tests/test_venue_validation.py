@@ -1,3 +1,4 @@
+import json
 import time
 
 import numpy as np
@@ -7,7 +8,7 @@ from backend.ingress import MeasuredGateArrivals
 from backend.metrics import displacement_errors, exit_time_curve, nearest_neighbor_distances, overlap_rate
 from backend.observations import ObservationFrame, ObservationPerson, rasterize_coverage
 from backend.venue import VenueLayout
-from scripts.eval_venue import count_gate_crossings, evaluate, score_advisories
+from scripts.eval_venue import count_gate_crossings, evaluate, load_frames, score_advisories
 
 
 @pytest.fixture
@@ -79,6 +80,31 @@ def test_venue_eval_uses_later_reference_only_for_matching_horizons(venue):
     assert result["camera_count_error_people"] == 0
     assert result["persistence"]["density_mae_people_m2"] > 0
     assert result["persistence"]["occupancy_error_people"] == 0
+    summary = report["summary_by_horizon_sec"]
+    assert summary["1"]["paired_samples"] == 1 and summary["2"]["paired_samples"] == 0
+    assert summary["1"]["occupancy_error_people"]["skill_vs_persistence"] is None
+    assert summary["2"]["density_mae_people_m2"] is None
+    warning = report["forecast_cells_by_cut"][0]
+    assert warning["matched_future_samples"] == 1 and warning["requested_future_samples"] == 2
+    assert warning["false_alert_cells"] is None
+
+
+def test_replay_frame_provenance_detects_calibration_drift(tmp_path):
+    path = tmp_path / "observations.jsonl"
+    row = {"camera_id": "north", "calibration_sha256": "calibration-a",
+           "timestamp_sec": 1.0, "people": []}
+    path.write_text(json.dumps(row), encoding="utf-8")
+    provenance = {}
+    assert load_frames(path, expected_camera="north",
+                       expected_calibration_sha256="calibration-a", provenance=provenance) == {1.0: ()}
+    assert provenance["calibration_verified"] is True
+    with pytest.raises(ValueError, match="different camera calibration"):
+        load_frames(path, expected_camera="north", expected_calibration_sha256="calibration-b")
+
+    rows = [row, {**row, "timestamp_sec": 2.0, "camera_id": "another"}]
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    with pytest.raises(ValueError, match="multiple cameras"):
+        load_frames(path)
 
 
 def test_advisory_lead_time_requires_reference_coverage():

@@ -15,7 +15,9 @@ import numpy as np
 from typing import List, Tuple, Dict
 
 from .models import Agent, Point, AGENT_PROFILES
-from .physics_parameters import DEFAULT_SFM, INTERACTION_CUTOFF, SFMParameters
+from .physics_parameters import (
+    DEFAULT_SFM, INTERACTION_CUTOFF, SFMParameters, angular_repulsion_weight,
+)
 from .rng import Rng
 
 
@@ -63,6 +65,7 @@ class SocialForceModel:
         self.B = parameters.B
         self.k = parameters.k
         self.kappa = parameters.kappa
+        self.rear_force_weight = parameters.rear_force_weight
 
         self.grid_width = grid_width
         self.grid_height = grid_height
@@ -82,6 +85,7 @@ class SocialForceModel:
         velocities = np.array([[a.vel.x, a.vel.y] for a in agents])
 
         forces = np.zeros((n, 2))
+        headings = {}
 
         # ━━━ 1. DESIRE FORCE ━━━
         for i, a in enumerate(agents):
@@ -99,6 +103,8 @@ class SocialForceModel:
             dist = np.linalg.norm(direction)
             if dist > 0.1:
                 e_i = direction / dist
+                if self.rear_force_weight < 1:
+                    headings[i] = e_i
                 v_desired = speed * e_i
                 f_desire = (a.mass / self.tau) * (v_desired - velocities[i])
                 forces[i] += f_desire
@@ -134,7 +140,11 @@ class SocialForceModel:
 
                 n_ij = d_ij / d
 
-                f_repulsion = self.A * np.exp((r_ij - d) / self.B) * n_ij
+                repulsion = self.A * np.exp((r_ij - d) / self.B)
+                if i in headings:
+                    cosine = float(np.clip(-headings[i] @ n_ij, -1.0, 1.0))
+                    repulsion *= angular_repulsion_weight(cosine, self.rear_force_weight)
+                f_repulsion = repulsion * n_ij
 
                 if d < r_ij:
                     overlap = r_ij - d
@@ -172,7 +182,11 @@ class SocialForceModel:
 
                     if d < INTERACTION_CUTOFF:
                         n_ij = d_ij / d
-                        f_repulsion = (self.A * 1.2) * np.exp((r_ij - d) / self.B) * n_ij
+                        repulsion = self.A * 1.2 * np.exp((r_ij - d) / self.B)
+                        if i in headings:
+                            cosine = float(np.clip(-headings[i] @ n_ij, -1.0, 1.0))
+                            repulsion *= angular_repulsion_weight(cosine, self.rear_force_weight)
+                        f_repulsion = repulsion * n_ij
 
                         if d < r_ij:
                             overlap = r_ij - d

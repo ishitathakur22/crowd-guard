@@ -115,7 +115,7 @@ def check_density():
 
 
 def check_fundamental_diagram():
-    """Run the same empirical density-sensitivity test as the benchmark suite."""
+    """Run the historical transient check against the default physics profile."""
     _header("fundamental diagram vs Weidmann (1993)")
     from scripts.eval_fundamental import check_density_sensitivity
 

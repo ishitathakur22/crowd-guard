@@ -6,6 +6,7 @@ import time
 import numpy as np
 import torch
 import logging
+from importlib import import_module
 
 from .model_manager import model_manager
 
@@ -51,14 +52,24 @@ class YOLOWorker(BaseVisionModel):
         #: frames rather than positional.
         self.track = track
         self._names = None
+        self.load_error = None
 
         # Register with the model manager
         model_manager.register(task_name, "yolo", model_path)
 
     def load(self):
+        self.load_error = None
+        if self.track:
+            try:
+                import_module("lap")
+            except (ImportError, OSError, ValueError) as exc:
+                self.load_error = "ByteTrack requires a compatible lap installation"
+                logger.warning("%s: %s", self.load_error, exc)
+                return False
         try:
             from ultralytics import YOLO
         except (ImportError, OSError) as exc:
+            self.load_error = "Ultralytics could not be imported"
             logger.warning("Ultralytics could not be imported: %s", exc)
             return False
 

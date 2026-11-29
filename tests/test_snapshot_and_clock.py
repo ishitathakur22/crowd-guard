@@ -128,9 +128,17 @@ def test_concurrent_reads_during_ticks_are_safe():
 
 
 def test_fundamental_diagram_slows_with_density():
-    from scripts.eval_fundamental import check_density_sensitivity
+    from scripts.eval_fundamental import (
+        CORRIDOR_CANDIDATE, CORRIDOR_HOLDOUT_DENSITIES, CORRIDOR_HOLDOUTS,
+        assert_density_sensitivity, corridor_report,
+    )
 
-    check_density_sensitivity()
+    for width, seed in CORRIDOR_HOLDOUTS:
+        case = {"width": width, "seed": seed, "densities": CORRIDOR_HOLDOUT_DENSITIES}
+        baseline = corridor_report(**case)
+        calibrated = corridor_report(CORRIDOR_CANDIDATE, **case)
+        assert_density_sensitivity(calibrated)
+        assert calibrated["rmse"] < baseline["rmse"], f"no RMSE improvement in the {width} m corridor"
 
 
 def test_heatmap_matches_the_published_state():

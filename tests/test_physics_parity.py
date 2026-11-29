@@ -31,6 +31,7 @@ from backend.models import Agent, Point  # noqa: E402
 from backend.rng import Rng  # noqa: E402
 from backend.simulation import SimulationEngine  # noqa: E402
 from backend.physics import SocialForceModel  # noqa: E402
+from backend.physics_parameters import SFMParameters  # noqa: E402
 
 
 def fixed_crowd(n=40, seed=99):
@@ -141,6 +142,37 @@ def test_reference_implementation_parity():
         f"vectorised forces differ from the reference by {rel:.3e} relative; "
         f"more than summation order can explain"
     )
+
+
+def test_directional_repulsion_slows_following_without_changing_default():
+    """Equally near front/back pedestrians cancel only with isotropic repulsion."""
+    agents = [
+        Agent(id=index, pos=Point(x=x, y=5), goal=Point(x=25, y=4.5),
+              vel=Point(x=1.3, y=0), desired_speed=1.3)
+        for index, x in enumerate((9.1, 10.0, 10.9))
+    ]
+    forces = SocialForceModel().calculate_forces(agents, [])
+    np.testing.assert_allclose(forces[1], [0, 0], atol=1e-10)
+    profile = SFMParameters(rear_force_weight=0.3)
+    forces = SocialForceModel(parameters=profile).calculate_forces(agents, [])
+    expected = -(1 - profile.rear_force_weight) * profile.A * np.exp((0.6 - 0.9) / profile.B)
+    np.testing.assert_allclose(forces[1], [expected, 0])
+
+
+def test_directional_repulsion_matches_reference_with_camera_people():
+    from backend.physics_scalar import SocialForceModel as ReferenceModel
+
+    parameters = SFMParameters(rear_force_weight=0.45)
+    agents, walls = fixed_crowd()
+    observed = [
+        {"x": agents[3].pos.x + 0.2, "y": agents[3].pos.y + 0.1},
+        {"x": agents[10].pos.x - 0.7, "y": agents[10].pos.y},
+        {"x": agents[4].pos.x + 0.01, "y": agents[4].pos.y},
+        {"x": agents[4].pos.x - 0.01, "y": agents[4].pos.y},
+    ]
+    fast = SocialForceModel(parameters=parameters).calculate_forces(agents, walls, observed)
+    slow = ReferenceModel(parameters=parameters).calculate_forces(agents, walls, observed)
+    np.testing.assert_allclose(fast, slow, rtol=1e-10, atol=1e-10)
 
 
 if __name__ == "__main__":

@@ -73,7 +73,7 @@ class VisionPipeline:
                 if worker.loaded or worker.load():
                     loaded.append(name)
                 else:
-                    unavailable[name] = "model could not be loaded"
+                    unavailable[name] = worker.load_error or "model could not be loaded"
             return {
                 "loaded": "crowd" in loaded,
                 "models": sorted(loaded),

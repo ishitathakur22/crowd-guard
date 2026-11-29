@@ -1,30 +1,18 @@
-"""
-Fundamental diagram: does the simulated crowd walk like real people?
+"""Compare simulated walking speed with the repository's Weidmann reference.
 
-The speed-density relation `v(ρ)` is the single most-used validation artifact for a
-crowd model. It is what "does this physics reproduce human behaviour" reduces to in
-practice, and it requires no data acquisition: Weidmann's curve is a published
-closed-form fit to empirical pedestrian measurements.
+The legacy diagnostic samples a dispersing crowd injected in a short patch.
+The controlled corridor measures occupancy and axial speed in a fixed interior
+region during a through-flow with a staggered starting arrangement.
 
-    v(ρ) = v_free · (1 − exp(−γ · (1/ρ − 1/ρ_jam)))
-
-with `v_free = 1.34 m/s`, `γ = 1.913`, `ρ_jam = 5.4 p/m²` (Weidmann 1993, the form
-used by the SFPE handbook and by nearly every pedestrian-simulation paper since).
-
-Why this is worth doing even though it may fail
-------------------------------------------------
-The SFM's repulsion range was set to `B = 0.10` by fitting *one* number: the mean
-walking speed in a sparse venue. A single point says nothing about the shape of the
-curve, and it is the shape that governs whether a crowd packs and stalls the way real
-ones do. Until now every "accuracy" figure in this repository compared the forecast to
-the simulator; this compares the simulator to measurements of people.
-
-Usage:
-    python scripts/eval_fundamental.py
-    python scripts/eval_fundamental.py --points 12 --seed 1337
+Examples:
+    python scripts/eval_fundamental.py --protocol legacy --strict
+    python scripts/eval_fundamental.py --protocol corridor --profile candidate --strict
+    python scripts/eval_fundamental.py --fit-corridor
 """
 
 import argparse
+from dataclasses import asdict, replace
+from itertools import product
 import json
 import pathlib
 import statistics
@@ -37,6 +25,9 @@ if str(ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 
 from backend.density import local_density  # noqa: E402
+from backend.models import Agent, CellType, Point  # noqa: E402
+from backend.physics import SocialForceModel  # noqa: E402
+from backend.physics_parameters import DEFAULT_SFM  # noqa: E402
 from backend.simulation import SimulationEngine  # noqa: E402
 
 # Weidmann (1993), as used in the SFPE handbook.
@@ -44,6 +35,16 @@ V_FREE = 1.34      # m/s, free walking speed
 GAMMA = 1.913      # dimensionless shape parameter
 BENCHMARK_POINTS = (60, 200, 450, 800)
 RHO_JAM = 5.4      # p/m², density at which movement stops
+MIN_REFERENCE_SPEED_DROP = 0.3   # m/s
+MIN_SIMULATED_DROP_FRACTION = 0.25
+CORRIDOR_DENSITIES = (0.35, 0.75, 1.25, 1.75, 2.25)
+CORRIDOR_HOLDOUT_DENSITIES = (0.45, 1.0, 1.5, 2.0)
+CORRIDOR_HOLDOUTS = ((4, 2027), (6, 721))
+CORRIDOR_CANDIDATE = replace(DEFAULT_SFM, B=0.18, rear_force_weight=0.75)
+CORRIDOR_FIT_GRID = {
+    "B": (0.10, 0.14, 0.18, 0.22),
+    "rear_force_weight": (0.55, 0.65, 0.75, 0.85, 0.95),
+}
 
 
 def weidmann(rho):
@@ -53,7 +54,7 @@ def weidmann(rho):
     return V_FREE * (1.0 - np.exp(-GAMMA * (1.0 / rho - 1.0 / RHO_JAM)))
 
 
-def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20):
+def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20, *, parameters=DEFAULT_SFM):
     """
     Free-walking speed and local density for a fixed crowd size.
 
@@ -66,12 +67,11 @@ def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20):
     Warmup is needed only because the SFM relaxes an agent's velocity towards its
     desired value over roughly `tau`; the first ~10 ticks read low.
     """
-    engine = SimulationEngine(seed=seed)
+    engine = SimulationEngine(seed=seed, sfm_parameters=parameters)
     engine.auto_ingress = False
     engine.prediction_interval = 10**9
 
     # Clear the venue: this measures the fundamental diagram, not the floor plan.
-    from backend.models import Agent, CellType, Point
     engine.grid = [[CellType.EMPTY.value for _ in range(engine.width)]
                    for _ in range(engine.height)]
     engine.walls_cache = []
@@ -108,9 +108,7 @@ def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20):
         ld = local_density(raw, 1)
         occupied = raw > 0
         if occupied.any():
-            # Mean density over the cells people actually occupy - the same quantity
-            # Weidmann's measurements report, not a whole-venue average diluted by
-            # empty space.
+            # This occupied-cell average reproduces the legacy diagnostic.
             densities.append(float(ld[occupied].mean()))
 
     if not speeds or not densities:
@@ -122,121 +120,219 @@ def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20):
     }
 
 
-def check_density_sensitivity():
+def measure_corridor(target_density, seed=1337, *, corridor_width=5,
+                     parameters=DEFAULT_SFM):
+    """Count occupants and measure signed axial displacement in a fixed region."""
+    length = 44
+    height = corridor_width + 2
+    populated_length = 30
+    section_start, section_end = 12, 21
+    dt = 0.1
+    warmup, sample_steps = 30, 35
+    sfm = SocialForceModel(dt=dt, grid_width=length, grid_height=height,
+                           parameters=parameters)
+    walls = [(x, y) for x in range(length) for y in (0, height - 1)]
+    # A jittered staggered lattice avoids starting with heavily overlapping
+    # bodies. The target only sets initial placement; scores use measured density.
+    lanes = max(1, round(corridor_width * np.sqrt(target_density)))
+    columns = max(1, round(target_density * populated_length * corridor_width / lanes))
+    dx, dy = populated_length / columns, corridor_width / lanes
+    rng = np.random.default_rng(seed)
+    agents = []
+    for lane in range(lanes):
+        for column in range(columns):
+            x = 2 + (column + 0.25 + 0.5 * (lane % 2)) * dx + rng.uniform(-0.08, 0.08) * dx
+            y = 1 + (lane + 0.5) * dy + rng.uniform(-0.08, 0.08) * dy
+            agents.append(Agent(id=len(agents), pos=Point(x=x, y=y),
+                                goal=Point(x=length - 1, y=y - 0.5),
+                                desired_speed=V_FREE))
+    visits = 0
+    travel = 0.0
+    previous_x = np.array([agent.pos.x for agent in agents])
+    for step in range(warmup + sample_steps):
+        sfm.update_positions(agents, walls)
+        x = np.array([agent.pos.x for agent in agents])
+        if step >= warmup:
+            midpoint = (previous_x + x) * 0.5
+            y = np.array([agent.pos.y for agent in agents])
+            inside = (section_start <= midpoint) & (midpoint < section_end)
+            inside &= (1 <= y) & (y < height - 1)
+            visits += int(inside.sum())
+            travel += float((x - previous_x)[inside].sum())
+        previous_x = x
+    if visits == 0:
+        raise ValueError("no passages in the corridor measurement window")
+    return {
+        "target_density": target_density,
+        "spawn": len(agents),
+        "speed": travel / (visits * dt),
+        "density": visits / (sample_steps * (section_end - section_start) * corridor_width),
+        "person_samples": visits,
+    }
+
+
+def summarize(samples):
     rows = []
-    for count in BENCHMARK_POINTS:
-        sample = measure_at_density(count)
-        if sample is not None:
-            rows.append((count, sample["density"], sample["speed"]))
+    for sample in sorted(samples, key=lambda row: row["density"]):
+        expected = float(weidmann(sample["density"]))
+        rows.append({**sample, "weidmann": expected, "error": sample["speed"] - expected})
+    if not rows:
+        raise ValueError("no density measurements")
+    errors = np.array([row["error"] for row in rows])
+    dense = [abs(row["error"]) for row in rows if row["density"] >= 1.0]
+    sim_drop = rows[0]["speed"] - rows[-1]["speed"]
+    reference_drop = rows[0]["weidmann"] - rows[-1]["weidmann"]
+    return {
+        "rmse": float(np.sqrt(np.mean(errors ** 2))),
+        "mae": float(np.abs(errors).mean()),
+        "bias": float(errors.mean()),
+        "dense_error": float(np.mean(dense)) if dense else None,
+        "speed_drop_m_s": sim_drop,
+        "reference_speed_drop_m_s": reference_drop,
+        "density_sensitivity_passed": (
+            len(rows) >= 3 and reference_drop > MIN_REFERENCE_SPEED_DROP
+            and sim_drop > MIN_SIMULATED_DROP_FRACTION * reference_drop
+        ),
+        "points": rows,
+    }
 
-    print("  spawn | density | simulated | Weidmann | error")
-    for n, rho, v in rows:
-        print(f"  {n:>5} | {rho:>7.3f} | {v:>9.3f} | {weidmann(rho):>8.3f} "
-              f"| {v - weidmann(rho):+.3f}")
 
-    assert len(rows) >= 3, "not enough density measurements"
+def measure_legacy(points=BENCHMARK_POINTS, seed=1337, *, parameters=DEFAULT_SFM):
+    samples = []
+    for count in sorted(points):
+        row = measure_at_density(count, seed=seed, parameters=parameters)
+        if row is not None:
+            samples.append(row)
+    return summarize(samples)
 
-    errors = [v - weidmann(rho) for _n, rho, v in rows]
-    rmse = (sum(e * e for e in errors) / len(errors)) ** 0.5
-    bias = sum(errors) / len(errors)
-    sim_speed = [v for _n, _rho, v in rows]
-    real_speed = [weidmann(rho) for _n, rho, _v in rows]
 
-    sim_drop = sim_speed[0] - sim_speed[-1]
-    real_drop = real_speed[0] - real_speed[-1]
+def corridor_report(parameters=DEFAULT_SFM, *, seed=1337, width=5, densities=CORRIDOR_DENSITIES):
+    return summarize([
+        measure_corridor(density, seed, corridor_width=width, parameters=parameters)
+        for density in densities
+    ])
 
-    print(f"\n  RMSE {rmse:.3f} m/s, bias {bias:+.3f} m/s")
-    print(f"  speed drop over the density range: simulation {sim_drop:.3f} m/s, "
-          f"real {real_drop:.3f} m/s")
 
-    # The failure mode to catch: a crowd that walks at full speed regardless of
-    # crowding. Real pedestrians lose ~0.4 m/s across this range.
-    assert real_drop > 0.3, "reference curve is not behaving as expected"
-    assert sim_drop > 0.25 * real_drop, (
-        f"the simulated crowd barely slows with density ({sim_drop:.3f} m/s lost "
-        f"against {real_drop:.3f} for real people). It walks at a near-constant "
-        f"speed, so it cannot reproduce queueing or crush behaviour."
+def assert_density_sensitivity(report):
+    assert len(report["points"]) >= 3, "not enough density measurements"
+    reference_drop = report["reference_speed_drop_m_s"]
+    sim_drop = report["speed_drop_m_s"]
+    assert reference_drop > MIN_REFERENCE_SPEED_DROP, "sampled reference speeds span too narrow a range"
+    assert sim_drop > MIN_SIMULATED_DROP_FRACTION * reference_drop, (
+        f"the simulated crowd slows by {sim_drop:.3f} m/s across the density range "
+        f"where the reference drops by {reference_drop:.3f} m/s"
     )
-    print("  -> density sensitivity is present")
+
+
+def check_density_sensitivity():
+    """Check the original transient benchmark with the default SFM."""
+    report = measure_legacy()
+    print_summary(report)
+    assert_density_sensitivity(report)
+
+
+def fit_corridor():
+    """Select on the training corridor, then compare with the untouched defaults."""
+    candidates = []
+    for b, rear in product(CORRIDOR_FIT_GRID["B"], CORRIDOR_FIT_GRID["rear_force_weight"]):
+        parameters = replace(DEFAULT_SFM, B=b, rear_force_weight=rear)
+        candidates.append((parameters, corridor_report(parameters)))
+    parameters, score = min(candidates, key=lambda pair: pair[1]["rmse"])
+    return {
+        "profile_scope": "controlled synthetic corridors",
+        "parameters": asdict(parameters),
+        "search_grid": CORRIDOR_FIT_GRID,
+        "train": {
+            "width": 5, "seed": 1337, "densities": CORRIDOR_DENSITIES,
+            "default": corridor_report(), "candidate": score,
+        },
+        "held_out": [
+            {
+                "width": width, "seed": seed, "densities": CORRIDOR_HOLDOUT_DENSITIES,
+                "default": corridor_report(
+                    seed=seed, width=width, densities=CORRIDOR_HOLDOUT_DENSITIES
+                ),
+                "candidate": corridor_report(
+                    parameters, seed=seed, width=width, densities=CORRIDOR_HOLDOUT_DENSITIES
+                ),
+            }
+            for width, seed in CORRIDOR_HOLDOUTS
+        ],
+    }
+
+
+def print_summary(report):
+    print("| density (p/m2) | simulated | Weidmann | error |")
+    print("|---|---|---|---|")
+    for row in report["points"]:
+        print(f"| {row['density']:.3f} | {row['speed']:.3f} | "
+              f"{row['weidmann']:.3f} | {row['error']:+.3f} |")
+    print(f"RMSE {report['rmse']:.3f} m/s")
+    passed = "passed" if report["density_sensitivity_passed"] else "failed"
+    print(f"Density sensitivity gate {passed}, with speed drops "
+          f"{report['speed_drop_m_s']:.3f} simulated and "
+          f"{report['reference_speed_drop_m_s']:.3f} reference m/s")
+    if report["reference_speed_drop_m_s"] <= MIN_REFERENCE_SPEED_DROP:
+        print(f"The gate requires a reference speed drop above {MIN_REFERENCE_SPEED_DROP:g} m/s.")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Fundamental diagram vs Weidmann.")
-    ap.add_argument("--points", type=int, nargs="+",
-                    default=BENCHMARK_POINTS,
-                    help="crowd sizes to sample")
-    ap.add_argument("--seed", type=int, default=1337)
-    ap.add_argument("--out", default=str(ROOT / "benchmarks"))
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--protocol", choices=("legacy", "corridor"), default="legacy")
+    parser.add_argument("--profile", choices=("default", "candidate"), default="default")
+    parser.add_argument("--points", type=int, nargs="+", default=BENCHMARK_POINTS)
+    parser.add_argument("--densities", type=float, nargs="+", default=CORRIDOR_DENSITIES)
+    parser.add_argument("--width", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--fit-corridor", action="store_true",
+                        help="fit the predefined grid, then evaluate held-out corridors")
+    parser.add_argument("--strict", action="store_true",
+                        help="return nonzero if the density-sensitivity gate fails")
+    parser.add_argument("--out", type=pathlib.Path, default=ROOT / "benchmarks")
+    args = parser.parse_args()
+    if args.width < 2 or any(not 0 < d <= RHO_JAM for d in args.densities):
+        parser.error("corridors need a width of at least 2 m and positive densities up to jam density")
+    metadata = {
+        "reference": "Weidmann 1993", "v_free": V_FREE, "gamma": GAMMA, "rho_jam": RHO_JAM,
+        "gate": {
+            "min_reference_speed_drop_m_s": MIN_REFERENCE_SPEED_DROP,
+            "min_simulated_drop_fraction": MIN_SIMULATED_DROP_FRACTION,
+        },
+    }
+    if args.fit_corridor:
+        report = fit_corridor()
+        name = "fundamental_corridor_fit.json"
+        print(f"Selected parameters {report['parameters']}")
+        for subset in (report["train"], *report["held_out"]):
+            print(f"Width {subset['width']} m, seed {subset['seed']}")
+            print(f"Default RMSE {subset['default']['rmse']:.3f} m/s")
+            print_summary(subset["candidate"])
+        passed = all(
+            case["candidate"]["density_sensitivity_passed"]
+            and case["candidate"]["rmse"] < case["default"]["rmse"]
+            for case in report["held_out"]
+        )
+    else:
+        params = CORRIDOR_CANDIDATE if args.profile == "candidate" else DEFAULT_SFM
+        suffix = "_candidate" if args.profile == "candidate" else ""
+        if args.protocol == "legacy":
+            name = f"fundamental_diagram{suffix}.json"
+            report = measure_legacy(args.points, args.seed, parameters=params)
+        else:
+            name = f"fundamental_corridor{suffix}.json"
+            report = corridor_report(params, seed=args.seed, width=args.width, densities=args.densities)
+            report["width"] = args.width
+        report.update(seed=args.seed, protocol=args.protocol, parameters=asdict(params))
+        print_summary(report)
+        passed = report["density_sensitivity_passed"]
 
-    print("# Fundamental diagram: simulated vs Weidmann (1993)\n")
-    print(f"seed {args.seed}, reference v_free={V_FREE} m/s, "
-          f"gamma={GAMMA}, rho_jam={RHO_JAM} p/m2\n")
-
-    rows = []
-    for n in sorted(args.points):
-        r = measure_at_density(n, seed=args.seed)
-        if r is None:
-            print(f"  spawn {n}: no measurement")
-            continue
-        expected = float(weidmann(r["density"]))
-        err = r["speed"] - expected
-        rows.append({**r, "weidmann": expected, "error": err})
-        print(f"  spawn {n:>4}: density {r['density']:.3f} p/m2, "
-              f"sim {r['speed']:.3f} m/s, weidmann {expected:.3f} m/s, "
-              f"error {err:+.3f}")
-
-    if not rows:
-        sys.exit("no measurements")
-
-    print("\n## Comparison\n")
-    print("| density (p/m2) | simulated | Weidmann | error |")
-    print("|---|---|---|---|")
-    for r in rows:
-        print(f"| {r['density']:.3f} | {r['speed']:.3f} | "
-              f"{r['weidmann']:.3f} | {r['error']:+.3f} |")
-
-    errors = np.array([r["error"] for r in rows])
-    rmse = float(np.sqrt((errors ** 2).mean()))
-    mae = float(np.abs(errors).mean())
-    bias = float(errors.mean())
-
-    # The error that matters most is at high density: that is where a crowd either
-    # packs realistically or does not, and where the forecast's warnings live.
-    dense = [r for r in rows if r["density"] >= 1.0]
-    dense_err = float(np.abs([r["error"] for r in dense]).mean()) if dense else None
-
-    print(f"\n**RMSE:** {rmse:.3f} m/s across {len(rows)} points")
-    print(f"**MAE:**  {mae:.3f} m/s")
-    print(f"**Bias:** {bias:+.3f} m/s "
-          f"({'simulation walks faster' if bias > 0 else 'simulation walks slower'} "
-          f"than real people)")
-    if dense:
-        print(f"**Mean error at rho >= 1.0:** {dense_err:.3f} m/s "
-              f"over {len(dense)} points")
-
-    sim_drop = rows[0]["speed"] - rows[-1]["speed"]
-    reference_drop = rows[0]["weidmann"] - rows[-1]["weidmann"]
-    density_sensitive = (len(rows) >= 3 and reference_drop > 0.3
-                         and sim_drop > 0.25 * reference_drop)
-    print(f"Density sensitivity gate: {'passed' if density_sensitive else 'failed'} "
-          f"(simulation {sim_drop:.3f}, reference {reference_drop:.3f} m/s)")
-
-    path = pathlib.Path(args.out) / "fundamental_diagram.json"
+    path = args.out / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        "reference": "Weidmann 1993",
-        "v_free": V_FREE, "gamma": GAMMA, "rho_jam": RHO_JAM,
-        "seed": args.seed,
-        "rmse": rmse, "mae": mae, "bias": bias,
-        "dense_error": dense_err,
-        "speed_drop_m_s": sim_drop,
-        "reference_speed_drop_m_s": reference_drop,
-        "density_sensitivity_passed": density_sensitive,
-        "points": rows,
-    }, indent=2), encoding="utf-8")
-    print(f"wrote {path}")
+    path.write_text(json.dumps({**metadata, **report}, indent=2, allow_nan=False) + "\n",
+                    encoding="utf-8")
+    print(f"Wrote {path}")
+    return 0 if passed or not args.strict else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
