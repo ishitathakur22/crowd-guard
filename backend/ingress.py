@@ -19,6 +19,8 @@ Typical use:
 
 import json
 import os
+from math import isfinite
+from pathlib import Path
 from typing import List, Optional
 
 from .rng import Rng
@@ -27,6 +29,57 @@ _PROFILE_PATH = os.path.join(os.path.dirname(__file__), "data", "arrival_profile
 
 # Used when the profile file is missing so the simulation still runs. Flat curve.
 _FALLBACK_CURVE = [1.0 / 24.0] * 24
+
+
+class MeasuredGateArrivals:
+    """Expected arrivals per gate for explicitly measured time intervals."""
+
+    def __init__(self, source, intervals):
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("a measured profile needs a named data source")
+        self.source = source
+        self.intervals = {}
+        for gate_id, rows in intervals.items():
+            if not isinstance(gate_id, str) or not gate_id.strip():
+                raise ValueError("arrival gate IDs must be nonempty strings")
+            periods = []
+            for row in rows:
+                start, end = float(row["start_sec"]), float(row["end_sec"])
+                count = row["count"]
+                if (not isfinite(start) or not isfinite(end) or not 0 <= start < end
+                        or type(count) is not int or count < 0):
+                    raise ValueError("arrival intervals need nonnegative counts and ordered finite times")
+                periods.append((start, end, count / (end - start)))
+            periods.sort()
+            if not periods or any(a[1] > b[0] for a, b in zip(periods, periods[1:])):
+                raise ValueError("each measured gate needs nonoverlapping intervals")
+            self.intervals[gate_id] = tuple(periods)
+        if not self.intervals:
+            raise ValueError("a measured profile needs at least one gate")
+
+    @classmethod
+    def load(cls, path):
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(data["source"], data["gates"])
+
+    @property
+    def gate_ids(self) -> tuple[str, ...]:
+        return tuple(self.intervals)
+
+    def expected_by_gate(self, start_sec: float, duration_sec: float) -> dict[str, float]:
+        """Integrate the rate; only the supplied time windows contribute."""
+        end_sec = start_sec + duration_sec
+        return {
+            gate_id: sum(
+                rate * max(0.0, min(end_sec, end) - max(start_sec, start))
+                for start, end, rate in periods
+            )
+            for gate_id, periods in self.intervals.items()
+        }
+
+    def describe(self) -> dict:
+        return {"source": self.source, "profile_type": "measured_per_gate",
+                "gate_ids": list(self.intervals)}
 
 
 class ArrivalModel:

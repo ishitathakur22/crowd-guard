@@ -1,38 +1,50 @@
 #!/usr/bin/env bash
-# macOS / Linux equivalent of setup.bat
-#
-# Differences from the Windows setup.bat:
-#   - No CUDA. PyTorch installs from standard PyPI (Apple Silicon gets MPS support).
-#   - llama-cpp-python is built with Metal instead of CUDA, and is OPTIONAL.
-#   - The simulation runs without any AI models; vision deps are a separate step.
-set -e
+# Create a simulation-only or edge-vision environment on macOS or Linux.
+set -eu
 cd "$(dirname "$0")"
 
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Crowd Flow Optimiser - macOS Setup"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-
-if [ ! -x ".venv/bin/python" ]; then
-    echo "[1/3] Creating virtual environment..."
-    python3 -m venv .venv
-else
-    echo "[1/3] Virtual environment already exists."
+mode=--simulation-only
+if [ "$#" -eq 1 ]; then
+    mode="$1"
 fi
+case "$#:$mode" in
+    0:--simulation-only|1:--simulation-only|1:--vision|1:--cuda) ;;
+    *) echo "Usage: ./setup.sh [--simulation-only | --vision | --cuda]" >&2; exit 2 ;;
+esac
 
-./.venv/bin/python -m pip install --upgrade pip -q
+platform="$(uname -s)"
+if [ "$mode" = "--cuda" ] && [ "$platform" != "Linux" ]; then
+    echo "The CUDA profile requires Linux on this setup script." >&2
+    exit 2
+fi
+venv_python=./.venv/bin/python
+if [ ! -x "$venv_python" ]; then
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || {
+        echo "Install Python 3.12 or later before creating the environment." >&2
+        exit 1
+    }
+    python3 -m venv .venv
+fi
+"$venv_python" -c 'import sys; sys.exit(sys.version_info < (3, 12))' || {
+    echo "The .venv environment could not run Python 3.12 or later. Rename it and rerun setup." >&2
+    exit 1
+}
 
-echo "[2/3] Installing core dependencies (simulation + web server)..."
-./.venv/bin/pip install -q \
-    fastapi uvicorn pydantic numpy websockets \
-    torch torchvision opencv-python
-
-echo "[3/3] Core setup complete."
-echo
-echo "Run ./start.sh to launch the dashboard at http://localhost:8001"
-echo
-echo "OPTIONAL — AI vision pipeline (adds ~2GB of model weights):"
-echo "  ./.venv/bin/pip install ultralytics filterpy huggingface-hub"
-echo "  ./.venv/bin/python download_models.py"
-echo
-echo "OPTIONAL — VLM scene descriptions (Metal-accelerated build):"
-echo "  CMAKE_ARGS=\"-DGGML_METAL=on\" ./.venv/bin/pip install llama-cpp-python --no-cache-dir"
+if [ "$mode" = "--simulation-only" ]; then
+    "$venv_python" -m pip install -r requirements-deploy.txt
+else
+    if [ "$platform" = "Linux" ]; then
+        if [ "$mode" = "--cuda" ]; then
+            torch_profile=cu128
+        else
+            torch_profile=cpu
+        fi
+        "$venv_python" -m pip install \
+            --index-url "https://download.pytorch.org/whl/$torch_profile" \
+            "torch==2.11.0+$torch_profile" "torchvision==0.26.0+$torch_profile"
+    fi
+    "$venv_python" -m pip install -r requirements.txt
+    "$venv_python" download_models.py
+fi
+"$venv_python" -m pip check
+echo "Setup complete. See docs/edge-pilot.md for startup and smoke tests."

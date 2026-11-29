@@ -1,0 +1,286 @@
+"""Score a camera replay against independently annotated venue observations."""
+
+import argparse
+import json
+import sys
+import time
+from bisect import bisect_left
+from hashlib import file_digest
+from math import isfinite
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.density import local_density
+from backend.ingress import MeasuredGateArrivals
+from backend.models import CellType
+from backend.observations import ObservationFrame, ObservationPerson, covered_people, rasterize_coverage
+from backend.prediction import PILEUP_DENSITY
+from backend.simulation import SimulationEngine
+from backend.venue import VenueLayout
+
+
+def fingerprint(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def load_frames(path):
+    """Read increasing media timestamps and metre-grid positions from JSONL."""
+    frames = {}
+    with Path(path).open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            timestamp = float(entry["timestamp_sec"])
+            if not isfinite(timestamp) or timestamp < 0 or (frames and timestamp <= next(reversed(frames))):
+                raise ValueError(f"{path} needs finite, increasing timestamps in seconds")
+            people = tuple(ObservationPerson(**person) for person in entry["people"])
+            if not all(isfinite(p.x) and isfinite(p.y) for p in people):
+                raise ValueError(f"{path} has non-finite positions at {timestamp}")
+            frames[timestamp] = people
+    if not frames:
+        raise ValueError(f"{path} contains no frames")
+    return frames
+
+
+def nearest_timestamp(times, timestamp, tolerance):
+    index = bisect_left(times, timestamp)
+    nearby = times[max(0, index - 1):index + 1]
+    if not nearby:
+        return None
+    closest = min(nearby, key=lambda sample: abs(sample - timestamp))
+    return closest if abs(closest - timestamp) <= tolerance else None
+
+
+def count_grid(people, coverage):
+    counts = np.zeros(coverage.shape)
+    for person in covered_people(people, coverage):
+        counts[int(person.y), int(person.x)] += 1
+    return counts
+
+
+def count_gate_crossings(frames, venue, start, end, max_gap_sec):
+    if not 0 <= start < end or not 0 < max_gap_sec < float("inf"):
+        raise ValueError("provide an ordered counting window and positive frame gap")
+    counts = {gate.gate_id: 0 for gate in venue.gates}
+    previous = {}
+    for timestamp, people in frames.items():
+        if timestamp >= end + max_gap_sec:
+            break
+        current = {p.track_id: (p.x, p.y) for p in people if p.track_id is not None}
+        if timestamp >= start:
+            for track_id, position in current.items():
+                if track_id not in previous:
+                    continue
+                at, point = previous[track_id]
+                gap = timestamp - at
+                if 0 < gap <= max_gap_sec:
+                    for gate in venue.gates:
+                        crossing = gate.inward_crossing_fraction(point, position)
+                        if crossing is not None and start <= at + crossing * gap < end:
+                            counts[gate.gate_id] += 1
+        previous.update({track_id: (timestamp, point) for track_id, point in current.items()})
+    return counts
+
+
+def _score(predicted, actual, current_truth, coverage, neighborhood):
+    p, a = local_density(predicted)[neighborhood], local_density(actual)[neighborhood]
+    score = {
+        "density_mae_people_m2": float(np.mean(np.abs(p - a))),
+        "occupancy_error_people": float(abs(predicted[coverage].sum() - actual[coverage].sum())),
+    }
+    if current_truth is None:
+        return score
+    initially_clear = local_density(current_truth)[neighborhood] < PILEUP_DENSITY
+    forecast_breach = (p >= PILEUP_DENSITY) & initially_clear
+    actual_breach = (a >= PILEUP_DENSITY) & initially_clear
+    return {
+        **score,
+        "observed_breach_cells": int(actual_breach.sum()),
+        "true_alert_cells": int((forecast_breach & actual_breach).sum()),
+        "missed_alert_cells": int((~forecast_breach & actual_breach).sum()),
+        "false_alert_cells": int((forecast_breach & ~actual_breach).sum()),
+    }
+
+
+def score_advisories(warnings, neighborhood, first_breach, fully_sampled):
+    """Score the advisories actually shown to operators at a forecast cut."""
+    y, x = np.indices(neighborhood.shape)
+    entries = []
+    for warning in warnings:
+        wx, wy = warning["cell_x"], warning["cell_y"]
+        if warning["eta_sec"] <= 0 or not neighborhood[wy, wx]:
+            continue
+        nearby = (x - wx) ** 2 + (y - wy) ** 2 <= 4 ** 2
+        first = float(first_breach[nearby].min())
+        entries.append({
+            "warning_id": warning["warning_id"],
+            "forecast_eta_sec": warning["eta_sec"],
+            "outcome": ("matched" if isfinite(first) else
+                        "false_alert" if fully_sampled else "insufficient_reference"),
+            "lead_time_sec": first if isfinite(first) else None,
+        })
+    return entries
+
+
+def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
+             tolerance, seed, arrivals=None):
+    coverage = rasterize_coverage(polygon, venue.width, venue.height)
+    walkable = np.asarray(venue.grid()) != CellType.WALL.value
+    neighborhood = coverage & walkable & (local_density(coverage | ~walkable) >= 1.0)
+    coverage &= walkable
+    if not neighborhood.any():
+        raise ValueError("coverage needs a complete walkable scoring neighborhood")
+    truth_times = sorted(truth_frames)
+    camera_times = sorted(camera_frames)
+    results = {str(horizon): [] for horizon in horizons}
+    warning_results = []
+    headcounts = []
+    for idx, cut in enumerate(cuts):
+        if nearest_timestamp(camera_times, cut, 0) is None:
+            raise ValueError(f"cut {cut} must identify an exact camera timestamp")
+        current = camera_frames[cut]
+        annotation_time = nearest_timestamp(truth_times, cut, tolerance)
+        actual_current = truth_frames[annotation_time] if annotation_time is not None else None
+        engine = SimulationEngine(venue=venue, shadow_mode=True, measured_arrivals=arrivals, seed=seed)
+        engine.auto_ingress = False
+        engine.prediction_interval = 1
+        engine.prediction_engine.snapshot_interval_sec = step
+        engine.prediction_engine.horizon_minutes = (max(horizons) + 0.01) / 60
+        engine.prediction_engine.max_snapshots = max(horizons) // step
+        accepted = engine.ingest_observation(ObservationFrame(
+            "replay", "evaluation", f"cut-{idx}", 0, cut, time.monotonic(), current,
+            calibration_revision="evaluation-v1", coverage=polygon,
+        ))
+        if not accepted:
+            raise ValueError(f"the engine rejected replay cut {cut}")
+        engine.update()
+        forecast = dict(engine.prediction_engine.last_forecast_grids)
+        if not forecast:
+            raise ValueError(f"no forecast produced for calibrated replay cut {cut}")
+        seed_grid = count_grid(current, coverage)
+        current_truth = None if actual_current is None else count_grid(actual_current, coverage)
+        headcount_error = (None if current_truth is None else
+                           int(abs(current_truth.sum() - seed_grid.sum())))
+        if current_truth is not None:
+            headcounts.append({
+                "cut_sec": cut, "annotation_sec": annotation_time,
+                "camera_people": int(seed_grid.sum()), "annotated_people": int(current_truth.sum()),
+                "absolute_error_people": headcount_error,
+            })
+        first_breach = np.full(coverage.shape, np.inf)
+        issued = np.zeros(coverage.shape, dtype=bool)
+        initially_clear = (local_density(current_truth) < PILEUP_DENSITY
+                           if current_truth is not None else np.zeros_like(coverage))
+        matched = 0
+        for horizon in sorted(forecast):
+            at = nearest_timestamp(truth_times, cut + horizon, tolerance)
+            if at is None:
+                continue
+            matched += 1
+            reference = count_grid(truth_frames[at], coverage)
+            actual_breach = neighborhood & initially_clear & (local_density(reference) >= PILEUP_DENSITY)
+            first_breach[actual_breach] = np.minimum(first_breach[actual_breach], at - cut)
+            issued |= neighborhood & initially_clear & (local_density(forecast[horizon]) >= PILEUP_DENSITY)
+            if horizon not in horizons:
+                continue
+            report = {
+                "cut_sec": cut,
+                "annotation_sec": at,
+                "camera_count_error_people": headcount_error,
+                "model": _score(forecast[horizon], reference, current_truth, coverage, neighborhood),
+                "persistence": _score(seed_grid, reference, current_truth, coverage, neighborhood),
+            }
+            results[str(int(horizon))].append(report)
+        if current_truth is not None and matched:
+            occurred = np.isfinite(first_breach)
+            warning_results.append({
+                "cut_sec": cut,
+                "matched_future_samples": matched,
+                "observed_breach_cells": int(occurred.sum()),
+                "missed_cells": int((occurred & ~issued).sum()),
+                "false_alert_cells": int((issued & ~occurred).sum()),
+                "lead_times_sec": first_breach[occurred & issued].tolist(),
+                "operator_advisories": score_advisories(
+                    engine.forecast_warnings, neighborhood, first_breach, matched == len(forecast)
+                ),
+            })
+    return {
+        "seed": seed,
+        "observed_cells": int(coverage.sum()),
+        "scored_neighborhoods": int(neighborhood.sum()),
+        "threshold_people_m2": PILEUP_DENSITY,
+        "requested_cuts": len(cuts),
+        "headcounts_at_cuts": headcounts,
+        "observations_per_horizon": {key: len(entries) for key, entries in results.items()},
+        "by_horizon_sec": results,
+        "forecast_cells_by_cut": warning_results,
+        "lead_time_basis": "seconds from the cut to the first annotated breach at a forecast sample",
+        "advisory_match_radius_m": 4,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--venue", type=Path, required=True)
+    parser.add_argument("--camera", type=Path, required=True, help="detected people JSONL")
+    parser.add_argument("--truth", type=Path, required=True, help="independently annotated people JSONL")
+    parser.add_argument("--coverage", type=Path, required=True, help="camera calibration or measured coverage JSON")
+    parser.add_argument("--reference-label", required=True, help="identifier for the held-out reference")
+    parser.add_argument("--cuts", type=float, nargs="+", required=True)
+    parser.add_argument("--horizons", type=int, nargs="+", default=[60, 180, 300])
+    parser.add_argument("--step", type=int, default=60)
+    parser.add_argument("--tolerance", type=float, default=0.25, help="timestamp tolerance in seconds")
+    parser.add_argument("--arrival-profile", type=Path)
+    parser.add_argument("--gate-counts", type=Path, help="manual directional gate count intervals JSON")
+    parser.add_argument("--max-track-gap", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    if args.camera.resolve() == args.truth.resolve():
+        parser.error("provide a separate, independently annotated reference")
+    if args.step <= 0 or any(h < args.step or h % args.step for h in args.horizons):
+        parser.error("horizons must be positive multiples of step")
+    if not 0 <= args.tolerance < args.step / 2 or not 0 < args.max_track_gap < float("inf"):
+        parser.error("use a nonnegative tolerance below half the forecast step and a positive track gap")
+    if not all(isfinite(cut) and cut >= 0 for cut in args.cuts):
+        parser.error("cut times must be finite and nonnegative")
+    if len(set(args.cuts)) != len(args.cuts) or len(set(args.horizons)) != len(args.horizons):
+        parser.error("provide distinct cuts and forecast horizons")
+    inputs = {
+        "venue": args.venue, "camera": args.camera, "truth": args.truth, "coverage": args.coverage,
+        "arrival_profile": args.arrival_profile, "gate_counts": args.gate_counts,
+    }
+    if args.out.resolve() in {path.resolve() for path in inputs.values() if path is not None}:
+        parser.error("write the report to a separate path")
+    venue = VenueLayout.load(args.venue)
+    frames = load_frames(args.camera)
+    calibration = json.loads(args.coverage.read_text(encoding="utf-8"))
+    if isinstance(calibration, dict):
+        if (calibration.get("grid_width"), calibration.get("grid_height")) != (venue.width, venue.height):
+            parser.error("calibration grid dimensions must match the venue")
+        calibration = calibration["coverage_polygon_grid"]
+    polygon = tuple(map(tuple, calibration))
+    arrivals = MeasuredGateArrivals.load(args.arrival_profile) if args.arrival_profile else None
+    report = evaluate(venue, frames, load_frames(args.truth), polygon, args.cuts,
+                      args.horizons, args.step, args.tolerance, args.seed, arrivals)
+    report["reference_label"] = args.reference_label
+    report["inputs_sha256"] = {name: fingerprint(path) for name, path in inputs.items() if path}
+    if args.gate_counts:
+        windows = json.loads(args.gate_counts.read_text(encoding="utf-8"))
+        report["gate_crossings"] = []
+        for entry in windows:
+            start, end = entry["start_sec"], entry["end_sec"]
+            gate = entry["gate_id"]
+            detected = count_gate_crossings(frames, venue, start, end, args.max_track_gap)[gate]
+            expected = arrivals.expected_by_gate(start, end - start).get(gate) if arrivals else None
+            report["gate_crossings"].append({**entry, "detected": detected, "profile_expected": expected})
+    args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

@@ -99,10 +99,12 @@ class DensityAnalyzer:
     and classifies each cell by Fruin's Level-of-Service.
     """
     
-    def __init__(self, width: int, height: int, kernel_radius: int = 2):
+    def __init__(self, width: int, height: int, kernel_radius: int = 2,
+                 local_radius: Optional[int] = None):
         self.width = width
         self.height = height
         self.kernel_radius = kernel_radius
+        self.local_radius = kernel_radius if local_radius is None else local_radius
         
         # Pre-compute Gaussian kernel for smoothing
         self.kernel = self._build_gaussian_kernel(kernel_radius, sigma=1.0)
@@ -220,7 +222,7 @@ class DensityAnalyzer:
         actually hold someone are emitted, so the payload stays bounded.
         """
         zones = []
-        smoothed = local_density(raw_density, self.kernel_radius)
+        smoothed = local_density(raw_density, self.local_radius)
 
         ys, xs = np.nonzero(raw_density > 0)
         for y, x in zip(ys.tolist(), xs.tolist()):
@@ -250,9 +252,9 @@ class DensityAnalyzer:
 
         # Same measure as `classify_zones`, so a hazard and a zone label never
         # disagree about how crowded the same cell is.
-        current = local_density(raw_density, self.kernel_radius)
+        current = local_density(raw_density, self.local_radius)
         if predicted_density is not None:
-            predicted = local_density(predicted_density, self.kernel_radius)
+            predicted = local_density(predicted_density, self.local_radius)
         else:
             predicted = current
 
@@ -339,7 +341,7 @@ class DensityAnalyzer:
         trend and the time-to-choke describe a different quantity from the LoS label
         printed beside them.
         """
-        self.density_history.append(local_density(raw_density, self.kernel_radius))
+        self.density_history.append(local_density(raw_density, self.local_radius))
         if len(self.density_history) > self.history_max_len:
             self.density_history.pop(0)
     
@@ -392,8 +394,11 @@ class DensityAnalyzer:
         decimals: the payload is transmitted every broadcast, and full float64
         precision roughly doubles its size for no visible difference in a heatmap.
         """
-        raw = self.compute_raw_density(agents)
-        smoothed = self.compute_smoothed_density(raw)
+        return self.heatmap_from_density(self.compute_raw_density(agents))
+
+    def heatmap_from_density(self, raw_density: np.ndarray) -> List[List[float]]:
+        """Render the same raw field used by the operational rules."""
+        smoothed = self.compute_smoothed_density(raw_density)
         return np.round(np.clip(smoothed, 0.0, 5.0), 3).tolist()
     
     def get_flow_vectors_for_viz(self, agents: List[Agent]) -> List[Dict]:

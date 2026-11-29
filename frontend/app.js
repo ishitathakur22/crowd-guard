@@ -12,9 +12,11 @@ let ws;
 let gridConfig = null;
 let simulationState = null;
 let heatmapData = null;
-let visionData = null;
 let prevAgentPositions = {};
 let animationFrame = 0;
+let observationClock = null;
+let displayedObservationStatus = null;
+let simulationControlsEnabled = null;
 
 const CELL_SIZE = 20;
 const INTERP_FACTOR = 0.18;
@@ -55,6 +57,7 @@ const crowdSizeVal = document.getElementById('crowd-size-val');
 const btnVisionStart = document.getElementById('btn-vision-start');
 const btnVisionStop = document.getElementById('btn-vision-stop');
 const visionStatus = document.getElementById('vision-status');
+const cameraIdInput = document.getElementById('vision-camera-id');
 
 const statAgents = document.getElementById('stat-agents');
 const statRerouted = document.getElementById('stat-rerouted');
@@ -66,6 +69,88 @@ const tickCounter = document.getElementById('tick-counter');
 const avgDensityBadge = document.getElementById('avg-density');
 const connectionDot = document.getElementById('connection-dot');
 const connectionText = document.getElementById('connection-text');
+const observationDetails = document.getElementById('observation-details');
+
+const sourceLabels = {
+    camera: 'Camera',
+    replay: 'Replay',
+    http: 'External observations',
+    observed: 'Observed',
+    mixed: 'Mixed',
+    simulated: 'Simulated',
+    simulation: 'Simulated',
+};
+
+function updateObservationClock(observation) {
+    if (observation?.status !== 'fresh' || !Number.isFinite(observation.age_sec)) {
+        observationClock = null;
+        return;
+    }
+    const frame = JSON.stringify([observation.source_id, observation.session_id, observation.sequence, observation.captured_at]);
+    const now = performance.now();
+    // Repeated snapshots can arrive over a healthy WebSocket after capture has stopped.
+    const previousAge = observationClock?.frame === frame
+        ? observationClock.age + (now - observationClock.received) / 1000
+        : 0;
+    observationClock = { frame, age: Math.max(observation.age_sec, previousAge), received: now };
+}
+
+function currentObservation() {
+    if (!simulationState) return { status: 'unavailable', fallback_reason: 'awaiting_dashboard' };
+    const observation = simulationState.observation || { status: 'simulation' };
+    if (!observationClock || observation.status !== 'fresh') return observation;
+
+    const age = observationClock.age + (performance.now() - observationClock.received) / 1000;
+    if (Number.isFinite(observation.max_age_sec) && age > observation.max_age_sec) {
+        return { ...observation, status: 'stale', age_sec: age, coverage: null, observed_count: null, fallback_reason: 'frame_stale' };
+    }
+    return { ...observation, age_sec: age };
+}
+
+function observationHasExpired(observation) {
+    return simulationState?.observation?.status === 'fresh' && observation.status !== 'fresh';
+}
+
+function updateObservationUI(observation) {
+    const status = observation.status;
+    const source = sourceLabels[observation.source] || 'Observation';
+    const fallback = {
+        awaiting_dashboard: 'Waiting for dashboard data.',
+        stream_unavailable: 'Observation stream unavailable. Map shows simulation.',
+        awaiting_observation: 'Waiting for a calibrated frame. Map shows simulation.',
+    };
+    let details = fallback[observation.fallback_reason] || 'Map shows simulation.';
+
+    if (status === 'fresh') {
+        const age = Number.isFinite(observation.age_sec) ? ` · ${observation.age_sec.toFixed(1)}s old` : '';
+        const count = observation.observed_count;
+        const countText = Number.isFinite(count) ? `${count} people detected` : 'Occupancy pending';
+        details = `${countText} in outlined coverage${age}. Other areas are simulated.`;
+    } else if (status === 'uncalibrated') {
+        details = observation.fallback_reason === 'coverage_empty'
+            ? 'No measured floor coverage. Map shows simulation.'
+            : 'Measured calibration and coverage are required. Map shows simulation.';
+    } else if (status === 'stale') {
+        const age = Number.isFinite(observation.age_sec) ? ` · ${observation.age_sec.toFixed(1)}s old` : '';
+        details = `${source} data expired${age}. Map shows simulation.`;
+    } else if (status === 'simulation') {
+        details = 'Showing simulation. Camera occupancy is unknown.';
+    }
+
+    const labels = {
+        fresh: observation.source === 'camera' ? 'Camera live' : source,
+        stale: 'Stale',
+        unavailable: 'Unavailable',
+        uncalibrated: 'Uncalibrated',
+        simulation: 'Simulation',
+    };
+    if (displayedObservationStatus !== status || visionStatus.textContent !== labels[status]) {
+        visionStatus.textContent = labels[status] || 'Unavailable';
+        visionStatus.dataset.observationStatus = status;
+    }
+    observationDetails.textContent = details;
+    displayedObservationStatus = status;
+}
 
 // ═══════════════════════════════════════════════════════════════════
 // COLOR UTILITIES
@@ -122,7 +207,9 @@ function initWebSocket() {
 
     ws.onopen = () => {
         connectionDot.classList.remove('disconnected');
-        connectionText.textContent = 'Live';
+        connectionDot.parentElement.classList.add('live');
+        connectionText.textContent = 'Connected';
+        setGateFeedback('');
     };
 
     ws.onmessage = (event) => {
@@ -143,30 +230,59 @@ function initWebSocket() {
             }
             simulationState = data.state;
             heatmapData = data.heatmap;
+            updateObservationClock(simulationState.observation);
             updateAllUI();
         } else if (data.type === 'vision_update') {
-            visionData = data.data;
-            updateVisionDashboard(visionData);
+            updateVisionDashboard(data.data);
+        } else if (data.type === 'gate_command_result') {
+            handleGateCommandResult(data);
         }
     };
 
     ws.onclose = () => {
         connectionDot.classList.add('disconnected');
+        connectionDot.parentElement.classList.remove('live');
         connectionText.textContent = 'Reconnecting…';
+        clearDisconnectedState();
         setTimeout(initWebSocket, 2000);
     };
 
     ws.onerror = () => {
         connectionDot.classList.add('disconnected');
-        connectionText.textContent = 'Error';
+        connectionDot.parentElement.classList.remove('live');
+        connectionText.textContent = 'Connection error';
+        clearDisconnectedState();
     };
 }
 
 function sendCommand(cmd) {
     if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(cmd));
+        return true;
     }
+    return false;
 }
+
+function clearDisconnectedState() {
+    simulationState = null;
+    heatmapData = null;
+    observationClock = null;
+    prevAgentPositions = {};
+    tooltip.classList.remove('visible');
+    pendingGateCommands.clear();
+    setGateFeedback('Dashboard disconnected. Command confirmation is unavailable.');
+    updateVisionDashboard({ mode: 'idle', detections: {} });
+    updateAllUI();
+}
+
+setInterval(() => {
+    const observation = currentObservation();
+    if (observation.status !== displayedObservationStatus) {
+        updateAllUI();
+    } else if (observation.status === 'fresh' || observation.status === 'stale') {
+        updateObservationUI(observation);
+    }
+}, 250);
 
 // ═══════════════════════════════════════════════════════════════════
 // RENDERING — Base Layer (Static: walls, gates, exits)
@@ -232,13 +348,14 @@ function drawHeatmapLayer() {
 // RENDERING — Flow Vector Layer
 // ═══════════════════════════════════════════════════════════════════
 
-function drawFlowVectors() {
+function drawFlowVectors(coverage) {
     if (!heatmapData || !heatmapData.flow_vectors) return;
 
     const vectors = heatmapData.flow_vectors;
     ctx.lineWidth = 1.5;
 
     for (const v of vectors) {
+        if (coverage?.[v.y]?.[v.x]) continue;
         const cx = v.x * CELL_SIZE + CELL_SIZE / 2;
         const cy = v.y * CELL_SIZE + CELL_SIZE / 2;
         const angle = Math.atan2(v.vy, v.vx);
@@ -311,10 +428,11 @@ function drawPathLayer() {
 // RENDERING — Agent Layer (circles with velocity trails)
 // ═══════════════════════════════════════════════════════════════════
 
-function drawAgents() {
+function drawAgents(coverage) {
     if (!simulationState || !simulationState.agents) return;
 
     for (const agent of simulationState.agents) {
+        if (coverage?.[Math.floor(agent.pos.y)]?.[Math.floor(agent.pos.x)]) continue;
         let renderX = agent.pos.x;
         let renderY = agent.pos.y;
 
@@ -325,8 +443,9 @@ function drawAgents() {
             prevAgentPositions[agent.id] = { x: renderX, y: renderY };
         }
 
-        const px = renderX * CELL_SIZE + CELL_SIZE / 2;
-        const py = renderY * CELL_SIZE + CELL_SIZE / 2;
+        if (coverage?.[Math.floor(renderY)]?.[Math.floor(renderX)]) continue;
+        const px = renderX * CELL_SIZE;
+        const py = renderY * CELL_SIZE;
         const radius = CELL_SIZE / 2.8;
 
         const speed = Math.sqrt(agent.vel.x ** 2 + agent.vel.y ** 2);
@@ -362,6 +481,52 @@ function drawAgents() {
 // RENDERING — Labels Layer
 // ═══════════════════════════════════════════════════════════════════
 
+function drawObservationLayer(context, coverage, size, showPeople) {
+    if (!coverage) return;
+
+    context.fillStyle = 'rgba(45, 212, 191, 0.13)';
+    context.strokeStyle = '#5eead4';
+    context.lineWidth = size > 4 ? 1.5 : 0.8;
+    context.beginPath();
+    for (let y = 0; y < coverage.length; y++) {
+        const row = coverage[y];
+        for (let x = 0; x < row.length; x++) {
+            if (!row[x]) continue;
+            const left = x * size;
+            const top = y * size;
+            const right = left + size;
+            const bottom = top + size;
+            context.fillRect(left, top, size, size);
+            if (!coverage[y - 1]?.[x]) {
+                context.moveTo(left, top);
+                context.lineTo(right, top);
+            }
+            if (!coverage[y + 1]?.[x]) {
+                context.moveTo(left, bottom);
+                context.lineTo(right, bottom);
+            }
+            if (!row[x - 1]) {
+                context.moveTo(left, top);
+                context.lineTo(left, bottom);
+            }
+            if (!row[x + 1]) {
+                context.moveTo(right, top);
+                context.lineTo(right, bottom);
+            }
+        }
+    }
+    context.stroke();
+
+    if (!showPeople) return;
+    context.fillStyle = '#f0abfc';
+    for (const person of simulationState.real_agents || []) {
+        if (!coverage[Math.floor(person.y)]?.[Math.floor(person.x)]) continue;
+        context.beginPath();
+        context.arc(person.x * size, person.y * size, size > 4 ? 4.5 : 1.5, 0, Math.PI * 2);
+        context.fill();
+    }
+}
+
 function drawLabelsLayer() {
     if (!simulationState) return;
 
@@ -386,7 +551,7 @@ function drawLabelsLayer() {
 // RENDERING — Minimap
 // ═══════════════════════════════════════════════════════════════════
 
-function drawMinimap() {
+function drawMinimap(coverage, expiredObservation) {
     if (!gridConfig) return;
 
     const mCtx = minimapCtx;
@@ -401,7 +566,7 @@ function drawMinimap() {
         }
     }
 
-    if (heatmapData && heatmapData.heatmap && layers.heatmap) {
+    if (!expiredObservation && heatmapData?.heatmap && layers.heatmap) {
         const hm = heatmapData.heatmap;
         for (let y = 0; y < hm.length; y++) {
             for (let x = 0; x < hm[y].length; x++) {
@@ -415,6 +580,7 @@ function drawMinimap() {
 
     if (simulationState && simulationState.agents) {
         for (const agent of simulationState.agents) {
+            if (coverage?.[Math.floor(agent.pos.y)]?.[Math.floor(agent.pos.x)]) continue;
             mCtx.fillStyle = agent.rerouted ? '#f59e0b' : '#60a5fa';
             mCtx.fillRect(
                 Math.floor(agent.pos.x) * scale + 1,
@@ -424,18 +590,7 @@ function drawMinimap() {
         }
     }
 
-    if (simulationState && simulationState.real_agents) {
-        for (const real_agent of simulationState.real_agents) {
-            mCtx.fillStyle = '#ec4899';
-            mCtx.beginPath();
-            mCtx.arc(
-                Math.floor(real_agent.x) * scale + 2,
-                Math.floor(real_agent.y) * scale + 2,
-                3, 0, Math.PI * 2
-            );
-            mCtx.fill();
-        }
-    }
+    drawObservationLayer(mCtx, coverage, scale, true);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -454,24 +609,26 @@ function draw() {
     ctx.translate(panX, panY);
     ctx.scale(zoomLevel, zoomLevel);
 
+    const observation = currentObservation();
+    const coverage = observation.status === 'fresh' ? observation.coverage : null;
+    const expiredObservation = observationHasExpired(observation);
     if (baseCanvas) ctx.drawImage(baseCanvas, 0, 0);
-    if (layers.heatmap) drawHeatmapLayer();
-    if (layers.flow) drawFlowVectors();
-    if (layers.paths) drawPathLayer();
-    if (layers.agents) drawAgents();
-    if (layers.labels) drawLabelsLayer();
-    drawSignageOverlay();
+    if (layers.heatmap && !expiredObservation) drawHeatmapLayer();
+    if (layers.flow && !expiredObservation) drawFlowVectors(coverage);
+    if (layers.paths && !observation.shadow_mode) drawPathLayer();
+    if (layers.agents) drawAgents(coverage);
+    drawObservationLayer(ctx, coverage, CELL_SIZE, layers.agents);
+    if (layers.labels && !expiredObservation) drawLabelsLayer();
+    if (!observation.shadow_mode) drawSignageOverlay();
 
     ctx.restore();
 
-    drawMinimap();
+    drawMinimap(coverage, expiredObservation);
 
-    if (simulationState && simulationState.hazard_zones) {
-        const hasCritical = simulationState.hazard_zones.some(
-            hz => hz.severity === 'CRITICAL' || hz.severity === 'EMERGENCY'
-        );
-        canvas.classList.toggle('critical-alert', hasCritical);
-    }
+    const hasCritical = !expiredObservation && (simulationState?.hazard_zones || []).some(
+        hz => hz.severity === 'CRITICAL' || hz.severity === 'EMERGENCY'
+    );
+    canvas.classList.toggle('critical-alert', hasCritical);
 
     animationFrame++;
     requestAnimationFrame(draw);
@@ -509,17 +666,25 @@ function drawSignageOverlay() {
 // ═══════════════════════════════════════════════════════════════════
 
 function updateAllUI() {
-    if (!simulationState) return;
-
-    const s = simulationState;
+    const s = simulationState || {};
+    const observation = currentObservation();
+    const expiredObservation = observationHasExpired(observation);
+    const canShowDensity = Number.isFinite(s.max_density) && !expiredObservation;
+    const hazards = canShowDensity ? (s.hazard_zones || []) : [];
+    const forecast = !expiredObservation ? (s.predictions || []) : [];
+    const forecastWarnings = forecast.length ? (s.forecast_warnings || []) : [];
+    updateObservationUI(observation);
 
     // Stats
-    statAgents.textContent = s.total_agents || s.agents.length;
-    statRerouted.textContent = s.total_rerouted || 0;
-    statMaxDensity.textContent = (s.max_density || 0).toFixed(1);
-    statHazards.textContent = s.hazard_zones ? s.hazard_zones.length : 0;
+    const simulatedCount = observation.status === 'fresh' && Array.isArray(s.agents)
+        ? s.agents.filter(({ pos }) => !observation.coverage?.[Math.floor(pos.y)]?.[Math.floor(pos.x)]).length
+        : s.total_agents;
+    statAgents.textContent = simulatedCount ?? '—';
+    statRerouted.textContent = s.total_rerouted ?? '—';
+    statMaxDensity.textContent = canShowDensity ? (s.max_density || 0).toFixed(1) : '—';
+    statHazards.textContent = canShowDensity ? hazards.length : '—';
 
-    const hasHazards = s.hazard_zones && s.hazard_zones.length > 0;
+    const hasHazards = hazards.length > 0;
     document.getElementById('stat-card-bottleneck').classList.toggle('highlight', hasHazards);
     document.getElementById('stat-card-rerouted').classList.toggle('highlight', (s.total_rerouted || 0) > 0);
 
@@ -531,32 +696,47 @@ function updateAllUI() {
     simClock.textContent = `T + ${hrs}:${mins}:${secs}`;
 
     // Average density badge
-    avgDensityBadge.textContent = `Avg: ${(s.avg_density || 0).toFixed(1)}`;
+    avgDensityBadge.textContent = canShowDensity ? `Avg ${(s.avg_density || 0).toFixed(1)}` : 'Avg —';
 
     // Bottom bar
-    document.getElementById('bottom-agents').textContent = s.total_agents || s.agents.length;
+    document.getElementById('bottom-agents').textContent = simulatedCount ?? '—';
     document.getElementById('bottom-sim-time').textContent = `${totalSec}s`;
-    document.getElementById('bottom-speed').textContent = `${s.sim_speed || 1}×`;
+    document.getElementById('bottom-speed').textContent = `${s.sim_speed ?? 1}×`;
 
-    updateDensityTable(s.zone_densities || []);
-    updateGateList(s.gates || []);
-    updateAlerts(s.alerts || [], s.hazard_zones || []);
-    updatePredictionTimeline(s.predictions || []);
-    updateSignageList(s.signs || []);
-    updateRerouteList(s.suggested_routes || {}, s.total_rerouted || 0);
+    updateDensityTable(canShowDensity ? (s.zone_densities || []) : []);
+    const allowSimulationControls = Boolean(simulationState && !observation.shadow_mode);
+    updateSimulationControls(allowSimulationControls, s.sim_speed);
+    updateGateList(s.gates || [], !allowSimulationControls);
+    updateAlerts(hazards, observation, canShowDensity);
+    updatePredictionTimeline(forecast, s.forecast_source, s.forecast_observation);
+    updateSignageList(observation.shadow_mode ? [] : (s.signs || []));
+    updateRerouteList(observation.shadow_mode ? {} : (s.suggested_routes || {}), s.total_rerouted || 0);
 
-    // NEW: Recommended Actions + Event Setup clock
-    renderRecommendedActions(s);
+    renderRecommendedActions(forecastWarnings, canShowDensity ? s.gate_advisories || [] : [], observation, forecast.length > 0);
     renderAutopilot(s);
 
     const esClock = document.getElementById('es-clock');
     if (esClock) esClock.textContent = hourLabel(s.clock_hour ?? 0);
 }
 
+function updateSimulationControls(enabled, speed) {
+    const buttons = document.querySelectorAll('.speed-btn');
+    if (simulationControlsEnabled !== enabled) {
+        document.querySelectorAll('#panel-manual-spawn button, #panel-manual-spawn input, #event-setup-panel button, #event-setup-panel input')
+            .forEach(control => { control.disabled = !enabled; });
+        buttons.forEach(button => { button.disabled = !enabled; });
+        simulationControlsEnabled = enabled;
+        refreshIngressReadout();
+    }
+    buttons.forEach(button => {
+        button.classList.toggle('active', speed === Number(button.dataset.speed));
+    });
+}
+
 function updateDensityTable(zones) {
     const tbody = document.getElementById('density-tbody');
     if (!zones.length) {
-        tbody.innerHTML = '<tr><td colspan="4" style="color: var(--text-dim); text-align: center; padding: 12px;">No density data</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" style="color: var(--text-dim); text-align: center; padding: 12px;">No density data</td></tr>';
         return;
     }
 
@@ -570,15 +750,17 @@ function updateDensityTable(zones) {
             <td>${z.density.toFixed(1)}</td>
             <td><span class="los-badge ${z.los_level}">${z.los_level}</span></td>
             <td><span class="trend-indicator ${trendClass}">${trendIcon}</span></td>
+            <td>${sourceLabels[z.source] || 'Simulated'}</td>
         </tr>`;
     }).join('');
 }
 
-function updateGateList(gates) {
-    const container = document.getElementById('gate-list');
-    if (!gates.length) return;
+let gateListHtml = '';
 
-    container.innerHTML = gates.map(g => {
+function updateGateList(gates, disabledControls) {
+    const container = document.getElementById('gate-list');
+    const disabled = disabledControls ? 'disabled' : '';
+    const html = gates.map(g => {
         const status = String(g.status || '');
         const dotClass = status.includes('THROTTL') || status.includes('RESTRICT')
             ? 'throttled'
@@ -589,71 +771,76 @@ function updateGateList(gates) {
         return `<div class="gate-item">
             <div class="gate-info">
                 <span class="gate-dot ${dotClass}"></span>
-                <span>${g.gate_id}</span>
+                <span>${escapeHtml(g.gate_id)}</span>
             </div>
             <span class="gate-queue ${q > 0 ? 'has-queue' : ''}" title="People waiting outside / estimated wait">${q} q${waitLabel ? ' · ' + waitLabel : ''}</span>
             <span class="gate-rate">${(g.target_rate_per_sec ?? 0).toFixed(1)}/s</span>
-            <div class="gate-controls">
-                <button class="gate-btn open-btn" onclick="controlGate('${g.gate_id}','OPEN_FULL')" title="Open">●</button>
-                <button class="gate-btn throttle-btn" onclick="controlGate('${g.gate_id}','THROTTLE_FLOW')" title="Throttle">◐</button>
-                <button class="gate-btn close-btn" onclick="controlGate('${g.gate_id}','CLOSE')" title="Close">○</button>
+            <div class="gate-controls" data-gate="${escapeHtml(g.gate_id)}">
+                <button class="gate-btn open-btn" data-gate-action="OPEN_FULL" title="Simulate opening gate" ${disabled}>●</button>
+                <button class="gate-btn throttle-btn" data-gate-action="THROTTLE_FLOW" title="Simulate throttling gate" ${disabled}>◐</button>
+                <button class="gate-btn close-btn" data-gate-action="CLOSE" title="Simulate closing gate" ${disabled}>○</button>
             </div>
         </div>`;
     }).join('');
+    if (html !== gateListHtml) {
+        container.innerHTML = html;
+        gateListHtml = html;
+    }
 }
 
 function formatWait(sec) {
-    if (sec < 60) return `${Math.round(sec)}s`;
-    return `${Math.floor(sec / 60)}m ${String(Math.round(sec % 60)).padStart(2, '0')}s`;
+    const rounded = Math.round(sec);
+    if (rounded < 60) return `${rounded}s`;
+    return `${Math.floor(rounded / 60)}m ${String(rounded % 60).padStart(2, '0')}s`;
 }
 
-function updateAlerts(alerts, hazards) {
-    if (!alerts.length && (!hazards || hazards.length === 0)) {
-        alertList.innerHTML = '<li class="alert-item empty-alert">System nominal. No active hazards detected.</li>';
-        document.getElementById('alert-count').textContent = '0';
+function updateAlerts(hazards, observation, available) {
+    const current = hazards.slice(0, 15);
+    const count = document.getElementById('alert-count');
+    const severities = ['WARNING', 'CRITICAL', 'EMERGENCY'];
+    if (current.length) {
+        alertList.innerHTML = current.map(h => {
+            const severity = severities.includes(h.severity) ? h.severity : '';
+            const source = sourceLabels[h.source] || 'Simulated';
+            return `<li class="alert-item ${severity}">
+                <span>${escapeHtml(h.zone_label || `Zone (${h.cell_x}, ${h.cell_y})`)} · LoS ${escapeHtml(h.fruin_los)}</span>
+                <span class="alert-time">${source} · ${Number(h.current_density).toFixed(1)} p/m²</span>
+            </li>`;
+        }).join('');
+        count.textContent = hazards.length;
         return;
     }
 
-    const items = [];
-
-    if (alerts.length > 0) {
-        for (const a of alerts.slice(0, 15)) {
-            items.push(`<li class="alert-item ${a.severity}">
-                <span>${a.message}</span>
-                <span class="alert-time">${new Date(a.timestamp * 1000).toLocaleTimeString()}</span>
-            </li>`);
-        }
-    } else if (hazards.length > 0) {
-        const sevCounts = { EMERGENCY: 0, CRITICAL: 0, WARNING: 0, INFO: 0 };
-        for (const hz of hazards) {
-            sevCounts[hz.severity] = (sevCounts[hz.severity] || 0) + 1;
-        }
-        if (sevCounts.EMERGENCY > 0) {
-            items.push(`<li class="alert-item EMERGENCY">🚨 EMERGENCY: ${sevCounts.EMERGENCY} zones at crush-risk density</li>`);
-        }
-        if (sevCounts.CRITICAL > 0) {
-            items.push(`<li class="alert-item CRITICAL">🔴 ${sevCounts.CRITICAL} critical congestion zones — rerouting active</li>`);
-        }
-        if (sevCounts.WARNING > 0) {
-            items.push(`<li class="alert-item WARNING">⚠ ${sevCounts.WARNING} zones with rising density</li>`);
-        }
-    }
-
-    alertList.innerHTML = items.join('') || '<li class="alert-item empty-alert">System nominal. No active hazards detected.</li>';
-    document.getElementById('alert-count').textContent = String(items.length);
+    const scope = observation.status === 'fresh' ? 'in the current snapshot' : 'in the simulation';
+    const message = available ? `No hazard alerts ${scope}.` : 'Current hazard data unavailable.';
+    alertList.innerHTML = `<li class="alert-item empty-alert">${message}</li>`;
+    count.textContent = available ? '0' : '—';
 }
 
-function updatePredictionTimeline(predictions) {
+function updatePredictionTimeline(predictions, source, seed) {
     const container = document.getElementById('prediction-timeline');
     const statusBadge = document.getElementById('prediction-status');
+    const details = document.getElementById('forecast-details');
 
     if (!predictions.length) {
-        container.innerHTML = '<div style="font-size: 0.72rem; color: var(--text-dim); text-align: center; padding: 16px;">Predictions generate after 5+ agents are active</div>';
-        statusBadge.textContent = 'Idle';
+        container.innerHTML = '';
+        details.textContent = 'Waiting for a forecast.';
+        statusBadge.textContent = 'Unavailable';
         return;
     }
 
-    statusBadge.textContent = 'Active';
+    const seedTime = seed?.captured_at;
+    let seedLabel = '';
+    if (Number.isFinite(seedTime)) {
+        seedLabel = seed.source === 'replay'
+            ? ` · Replay frame at ${formatWait(seedTime)}`
+            : ` · Captured at ${new Date(seedTime * 1000).toLocaleTimeString()}`;
+    }
+    const lastOffset = predictions[predictions.length - 1].timestamp_offset_sec;
+    statusBadge.textContent = sourceLabels[source] || 'Simulated';
+    details.textContent = source === 'observed' || source === 'mixed'
+        ? `Pilot model through +${formatWait(lastOffset)}${seedLabel}. Venue validation pending.`
+        : `Simulation through +${formatWait(lastOffset)}.`;
     const maxPossibleDensity = 5.0;
 
     container.innerHTML = predictions.map(p => {
@@ -681,8 +868,6 @@ function updatePredictionTimeline(predictions) {
 
 function updateSignageList(signs) {
     const container = document.getElementById('sign-list');
-    if (!signs.length) return;
-
     const arrowMap = { RIGHT: '→', LEFT: '←', UP: '↑', DOWN: '↓', STRAIGHT: '→' };
     container.innerHTML = signs.map(s => {
         return `<div class="sign-item ${s.active ? 'active' : ''}">
@@ -715,248 +900,123 @@ function updateRerouteList(routes, count) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// RECOMMENDED ACTIONS (computed client-side from hazard_zones + gates)
-// Heuristic: nearest open gate by rate, sorted by time-to-choke.
-// Not a queueing model.
+// FORECAST ADVISORIES
 // ═══════════════════════════════════════════════════════════════════
 
-// LoS-C safe density ceiling (people/m²) — matches FRUIN_THRESHOLDS in
-// backend/density.py. Used to compute a real "divert %": how much inflow
-// has to drop for the worst zone to fall back under this line.
-const SAFE_DENSITY_PM2 = 1.08;
+let advisoriesHtml = '';
 
-// Cached list of named landmarks built once from the static grid
-// (gridConfig.grid), not invented — every entry corresponds to an actual
-// 'concession' cell the backend placed on the venue layout.
-let _landmarkZonesCache = null;
-
-// key: "originGateId>targetGateId" -> { pct, until }
-// Cards rebuild via innerHTML every tick, so a button's own state can't
-// persist — this is what lets the card show "✓ Diverted" for a few seconds
-// after a click instead of silently reverting to the same button.
-const _recentDiverts = new Map();
-const DIVERT_CONFIRM_MS = 4000;
-
-function getLandmarkZones() {
-    if (_landmarkZonesCache) return _landmarkZonesCache;
-    if (!gridConfig || !gridConfig.grid) return [];
-
-    const landmarks = [];
-    let foodCourtCount = 0;
-    for (let y = 0; y < gridConfig.height; y++) {
-        for (let x = 0; x < gridConfig.width; x++) {
-            if (gridConfig.grid[y][x] === 'concession') {
-                foodCourtCount++;
-                landmarks.push({ x, y, label: `Food Court ${foodCourtCount}` });
-            }
-        }
-    }
-    _landmarkZonesCache = landmarks;
-    return landmarks;
+function gateLabel(id) {
+    return String(id).replace('gate_', 'Gate ');
 }
 
-// Names a hazard by the nearest known landmark within range, otherwise
-// falls back to the raw cell coordinates (same as before).
-function zoneLabel(cellX, cellY) {
-    const landmarks = getLandmarkZones();
-    let nearest = null;
-    let nearestDist = Infinity;
-    for (const lm of landmarks) {
-        const d = Math.hypot(lm.x - cellX, lm.y - cellY);
-        if (d < nearestDist) {
-            nearestDist = d;
-            nearest = lm;
-        }
-    }
-    if (nearest && nearestDist <= 6) return nearest.label;
-    return `Zone (${cellX}, ${cellY})`;
-}
-
-// Nearest gate (any status) to a given cell — treated as the "origin"
-// gate feeding that congested zone, using each gate's real position.x/y.
-function nearestGate(gates, cellX, cellY) {
-    let best = null;
-    let bestDist = Infinity;
-    for (const g of gates) {
-        const gx = g.position ? g.position.x : null;
-        const gy = g.position ? g.position.y : null;
-        if (gx == null || gy == null) continue;
-        const d = Math.hypot(gx - cellX, gy - cellY);
-        if (d < bestDist) {
-            bestDist = d;
-            best = g;
-        }
-    }
-    return best;
-}
-
-function gateLabel(g) {
-    return g ? String(g.gate_id).replace('gate_', 'Gate ') : null;
-}
-
-// The panel used to rebuild on every state_update — at 2x-10x speed that's
-// 4 to 10 full DOM rebuilds per second, which a human can't read and which
-// destroys/recreates the divert buttons before anyone can click them. This
-// throttles actual re-renders to roughly human reading speed, independent
-// of sim speed. handleDivert() resets the timer to 0 so a click's own
-// confirmation state renders on the very next tick instead of waiting out
-// the rest of the window.
-let _raLastRender = 0;
-const RA_MIN_INTERVAL_MS = 1500;
-
-function renderRecommendedActions(s) {
-    if (Date.now() - _raLastRender < RA_MIN_INTERVAL_MS) return;
-    _raLastRender = Date.now();
-    _renderRecommendedActionsNow(s);
-}
-
-function _renderRecommendedActionsNow(s) {
+function renderRecommendedActions(warnings, gateAdvisories, observation, forecastAvailable) {
     const list = document.getElementById('ra-list');
     const count = document.getElementById('ra-count');
-    if (!list || !count) return;
+    const total = warnings.length + gateAdvisories.length;
+    count.textContent = forecastAvailable || total > 0 ? total : '—';
+    count.classList.toggle('zero', total === 0);
 
-    const hazards = (s.hazard_zones || [])
-        .filter(z => ['WARNING', 'CRITICAL', 'EMERGENCY'].includes(z.severity))
-        // time_to_choke_sec first; cell_x/cell_y as a deterministic tiebreak
-        // so zones tied on danger stop reshuffling every tick — several
-        // zones landing on the exact same density (a common plateau) used
-        // to reorder randomly each rebuild because only the primary key
-        // was compared.
-        .sort((a, b) =>
-            (a.time_to_choke_sec ?? 9999) - (b.time_to_choke_sec ?? 9999) ||
-            (a.cell_x - b.cell_x) ||
-            (a.cell_y - b.cell_y))
-        .slice(0, 4);
+    const forecastCards = warnings.map(w => {
+        const name = escapeHtml(w.zone_label || `Zone (${w.cell_x}, ${w.cell_y})`);
+        const eta = w.current_breach ? 'Current pile-up' : `Forecast · ${formatWait(w.eta_sec)}`;
+        const source = sourceLabels[w.source] || 'Simulated';
+        const id = escapeHtml(w.warning_id || '');
+        const peak = Number(w.peak_density).toFixed(1);
+        const pct = Number(w.divert_pct);
+        let action = '';
+        if (w.origin_gate && w.target_gate && pct > 0) {
+            const origin = escapeHtml(gateLabel(w.origin_gate));
+            const target = escapeHtml(gateLabel(w.target_gate));
+            action = `<div class="ra-body">Suggested diversion of ${pct}% from ${origin} to ${target}.</div>`;
+            if (id && !observation.shadow_mode) {
+                action += `<button class="ra-divert-btn" data-warning-id="${id}">Simulate diversion</button>`;
+            }
+        }
+        return `<div class="ra-card warn">
+            <div class="ra-top"><span class="ra-title">${name}</span><span class="ra-eta">${eta}</span></div>
+            <div class="ra-meta">${source} · Peak ${peak} p/m²${id ? ` · ${id}` : ''}</div>
+            ${action}
+        </div>`;
+    }).join('');
+    const gateCards = gateAdvisories.map(advisory => {
+        const gate = escapeHtml(gateLabel(advisory.gate_id));
+        const action = advisory.action === 'CLOSE' ? 'Suggested closure' : 'Suggested throttle';
+        const source = sourceLabels[advisory.source] || 'Simulated';
+        return `<div class="ra-card warn">
+            <div class="ra-top"><span class="ra-title">${gate}</span><span class="ra-eta">${action}</span></div>
+            <div class="ra-meta">${source} · Downstream density ${Number(advisory.downstream_density).toFixed(1)} p/m²</div>
+        </div>`;
+    }).join('');
+    const mode = observation.shadow_mode
+        ? '<p class="panel-detail">Shadow mode. Review advisories with venue staff.</p>'
+        : '';
+    const emptyMessage = forecastAvailable ? 'No forecast advisories in the current model output.' : 'Forecast advisories unavailable.';
+    const empty = warnings.length ? '' : `<div class="ra-empty">${emptyMessage}</div>`;
+    const html = mode + gateCards + forecastCards + empty;
+    if (html !== advisoriesHtml) {
+        list.innerHTML = html;
+        advisoriesHtml = html;
+    }
+}
 
-    count.textContent = hazards.length;
-    count.classList.toggle('zero', hazards.length === 0);
+const pendingGateCommands = new Map();
+let gateRequestSequence = 0;
 
-    if (!hazards.length) {
-        list.innerHTML = '<div class="ra-empty">No action needed. All zones within safe limits.</div>';
+function setGateFeedback(message) {
+    document.querySelectorAll('[data-gate-feedback]').forEach(el => {
+        el.textContent = message;
+    });
+}
+
+function requestGateCommand(command) {
+    const requestId = String(++gateRequestSequence);
+    if (!sendCommand({ ...command, request_id: requestId })) {
+        setGateFeedback('Dashboard disconnected. Command could not be sent.');
         return;
     }
 
-    const allGates = s.gates || [];
-    // gates jo closed/throttled nahi hain
-    const openGates = allGates.filter(g => {
-        const status = String(g.status || '');
-        return g.action !== 'CLOSE' &&
-            !status.includes('THROTTL') &&
-            !status.includes('RESTRICT');
-    });
-
-    const cards = hazards.map(z => {
-        const eta = z.time_to_choke_sec;
-        // time_to_choke_sec is 0.0 when density is not rising (no estimate)
-        const etaLabel = (eta != null && eta > 0 && eta < 600) ? `${Math.max(1, Math.round(eta / 60))} min` : '';
-        const dens = Number(z.current_density ?? z.density ?? 0);
-        const name = zoneLabel(z.cell_x, z.cell_y);
-
-        // Per-zone origin gate: whichever real gate sits closest to this
-        // hazard's cell — that's the one presumed to be feeding it.
-        const originGate = nearestGate(allGates, z.cell_x, z.cell_y);
-
-        // Least-loaded open gate that ISN'T the origin — shortest queue,
-        // then highest admit rate.
-        const target = [...openGates]
-            .filter(g => !originGate || g.gate_id !== originGate.gate_id)
-            .sort((a, b) =>
-                ((a.queue_length ?? 0) - (b.queue_length ?? 0)) ||
-                ((b.target_rate_per_sec ?? 0) - (a.target_rate_per_sec ?? 0)))[0];
-
-        // Per-zone divert %: how much inflow has to drop for THIS zone to
-        // fall back under the LoS-C safe ceiling (1.08 p/m², same threshold
-        // backend/density.py uses). Real formula, not a flat guess.
-        let pct = 0;
-        if (dens > SAFE_DENSITY_PM2) {
-            pct = Math.round(((dens - SAFE_DENSITY_PM2) / dens) * 100);
-            pct = Math.max(5, Math.min(95, pct));
-        }
-
-        const originLabel = gateLabel(originGate);
-        const targetLabel = gateLabel(target);
-        const etaPhrase = etaLabel ? ` in ${etaLabel}` : '';
-
-        let divertBlock = '';
-        let action;
-        if (target && originGate && originLabel && targetLabel && originLabel !== targetLabel && pct > 0) {
-            // Every number here is a real field off the gate objects — nothing invented.
-            const oq = originGate.queue_length ?? 0;
-            const ow = originGate.wait_time_sec ?? 0;
-            const tq = target.queue_length ?? 0;
-            const tRate = target.target_rate_per_sec ?? 0;
-
-            action = `${originLabel}: ${oq} queuing, ${ow.toFixed(1)}s wait. `
-                    + `Divert ${pct}% of new arrivals to ${targetLabel} — `
-                    + `currently ${tq} queuing, admitting ${tRate.toFixed(1)}/s.`;
-
-            const key = `${originGate.gate_id}>${target.gate_id}`;
-            const recent = _recentDiverts.get(key);
-
-            divertBlock = recent
-                ? `<div class="ra-divert-confirm">✓ Diverted ${recent.pct}% — draining ${originLabel}</div>`
-                : `<div class="ra-divert-row">
-                     <span class="ra-divert-label">${originLabel} → ${targetLabel}</span>
-                     <button class="ra-divert-btn"
-                             data-origin="${originGate.gate_id}"
-                             data-target="${target.gate_id}"
-                             data-pct="${pct}">
-                       Divert ${pct}%
-                     </button>
-                   </div>`;
-
-            const ap = s.autopilot;
-            const pend = ap && ap.enabled ? (ap.pending || []).find(p => p.origin === originGate.gate_id) : null;
-            if (pend && pend.seconds_left != null) {
-                divertBlock += `<div class="ra-auto-note">🤖 Autopilot will divert ${pend.pct}% in ${pend.seconds_left}s unless you act</div>`;
-            }
-        } else if (target && targetLabel) {
-            action = `${name} reaches LoS ${z.fruin_los || z.severity} (${dens.toFixed(1)} p/m²)${etaPhrase}. Shift intake toward <b>${targetLabel}</b>.`;
-        } else {
-            action = `${name} reaches LoS ${z.fruin_los || z.severity} (${dens.toFixed(1)} p/m²)${etaPhrase}. No clearer alternative — throttle intake.`;
-        }
-
-        return `
-          <div class="ra-card ${z.severity === 'WARNING' ? 'warn' : ''}">
-            <div class="ra-top">
-              <span class="ra-title">${name} congested</span>
-              ${etaLabel ? `<span class="ra-eta">${etaLabel}</span>` : ''}
-            </div>
-            <div class="ra-meta">${dens.toFixed(1)} p/m² · LoS ${z.fruin_los || z.severity}</div>
-            ${divertBlock}
-            <div class="ra-body">${action}</div>
-            ${!target ? '<div class="ra-nospare">no alternative with spare capacity</div>' : ''}
-          </div>`;
-    }).join('');
-
-    list.innerHTML = cards;
-}
-
-function handleDivert(originGateId, targetGateId, pct) {
-    sendCommand({
-        action: 'divert_gate',
-        origin_gate_id: originGateId,
-        target_gate_id: targetGateId,
-        pct: pct,
-    });
-
-    const key = `${originGateId}>${targetGateId}`;
-    _recentDiverts.set(key, { pct, until: Date.now() + DIVERT_CONFIRM_MS });
-    // Bypass the throttle once, so the confirmation shows on the very next
-    // state_update instead of waiting out whatever's left of the window.
-    _raLastRender = 0;
+    pendingGateCommands.set(requestId, command);
+    setGateFeedback('Waiting for server confirmation…');
     setTimeout(() => {
-        const entry = _recentDiverts.get(key);
-        if (entry && Date.now() >= entry.until) _recentDiverts.delete(key);
-    }, DIVERT_CONFIRM_MS + 100);
+        if (pendingGateCommands.delete(requestId) && gateRequestSequence === Number(requestId)) {
+            setGateFeedback('Server confirmation timed out.');
+        }
+    }, 5000);
 }
 
-// One delegated listener for the whole panel — cards are replaced wholesale
-// every tick, so listeners attached to individual buttons would leak/detach.
-document.getElementById('ra-list')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('.ra-divert-btn');
-    if (!btn) return;
-    handleDivert(btn.dataset.origin, btn.dataset.target, Number(btn.dataset.pct));
+function handleGateCommandResult(result) {
+    const command = pendingGateCommands.get(result.request_id);
+    if (!command || command.action !== result.action) return;
+    pendingGateCommands.delete(result.request_id);
+    if (gateRequestSequence !== Number(result.request_id)) return;
+
+    if (result.status === 'applied') {
+        setGateFeedback(command.action === 'divert_gate'
+            ? `Simulation confirmed: ${result.pct ?? command.pct}% diversion to ${gateLabel(command.target_gate_id)}.`
+            : `Simulation confirmed a gate change for ${gateLabel(command.gate_id)}.`);
+    } else if (result.status === 'shadow') {
+        setGateFeedback('Shadow mode blocked the gate change.');
+    } else {
+        setGateFeedback(typeof result.detail === 'string' ? result.detail : 'The server rejected the gate command.');
+    }
+}
+
+document.getElementById('ra-list').addEventListener('click', event => {
+    const button = event.target.closest('[data-warning-id]');
+    if (!button) return;
+    const warning = simulationState?.forecast_warnings?.find(w => w.warning_id === button.dataset.warningId);
+    const observation = currentObservation();
+    if (!warning || observationHasExpired(observation) || observation.shadow_mode) {
+        setGateFeedback('This advisory is no longer available for simulation.');
+        return;
+    }
+    requestGateCommand({
+        action: 'divert_gate',
+        warning_id: warning.warning_id,
+        origin_gate_id: warning.origin_gate,
+        target_gate_id: warning.target_gate,
+        pct: warning.divert_pct,
+    });
 });
 
 // ═══════════════════════════════════════════════════════════════════
@@ -978,7 +1038,7 @@ function apPost(path, body) {
         body: JSON.stringify(body || {}),
     })
         .then(r => r.json())
-        .then(d => { _apLogSeq = d.log_seq; renderApStatus(d); renderApLog(d.log || [], d.ack_seq); })
+        .then(d => { _apLogSeq = d.log_seq; renderApLog(d.log || [], d.ack_seq); })
         .catch(err => console.error('[Autopilot]', err));
 }
 
@@ -997,27 +1057,38 @@ function renderApStatus(ap) {
     const unseen = document.getElementById('ap-unseen');
     if (!toggle || !status) return;
 
-    toggle.checked = !!ap.enabled;
-    status.classList.toggle('on', !!ap.enabled);
-    status.textContent = ap.enabled
-        ? `On: diverts ${ap.wait_sec === 0 ? 'immediately' : `after ${ap.wait_sec}s without a response`} `
-          + `(only where already busy and a pile-up is due within ${Math.round(ap.max_eta_sec / 60)} min; max ${ap.max_pct}%)`
-        : 'Off: every decision waits for you';
+    const shadow = currentObservation().shadow_mode;
+    const active = ap?.enabled && !shadow;
+    toggle.checked = Boolean(active);
+    toggle.disabled = !ap || shadow;
+    status.classList.toggle('on', Boolean(active));
+    if (shadow) {
+        status.textContent = 'Shadow mode. Automatic gate changes paused.';
+    } else if (!ap) {
+        status.textContent = 'Unavailable';
+    } else if (active) {
+        status.textContent = `Simulates diversions ${ap.wait_sec === 0 ? 'immediately' : `after ${ap.wait_sec}s without a response`}. `
+            + `Acts within ${Math.round(ap.max_eta_sec / 60)} min of a predicted pile-up, up to ${ap.max_pct}%.`;
+    } else {
+        status.textContent = 'Off';
+    }
 
-    if (wait) wait.querySelectorAll('.ap-wait-btn').forEach(b =>
-        b.classList.toggle('on', Number(b.dataset.wait) === ap.wait_sec));
+    wait?.querySelectorAll('.ap-wait-btn').forEach(button => {
+        button.classList.toggle('on', Number(button.dataset.wait) === ap?.wait_sec);
+        button.disabled = !ap || shadow;
+    });
 
     if (pendingEl) {
-        const items = ap.enabled ? (ap.pending || []) : [];
+        const items = active ? (ap.pending || []) : [];
         pendingEl.innerHTML = items.map(p =>
-            `<div class="ap-pending-item">🤖 ${escapeHtml(gateLabel({ gate_id: p.origin }))} → ` +
-            `${escapeHtml(gateLabel({ gate_id: p.target }))} ` +
+            `<div class="ap-pending-item">🤖 ${escapeHtml(gateLabel(p.origin))} → ` +
+            `${escapeHtml(gateLabel(p.target))} ` +
             `${p.pct}% (${escapeHtml(p.zone)}) in ${p.seconds_left ?? 0}s unless you act</div>`).join('');
     }
 
     if (unseen) {
-        unseen.textContent = ap.unseen || 0;
-        unseen.classList.toggle('zero', !ap.unseen);
+        unseen.textContent = ap?.unseen || 0;
+        unseen.classList.toggle('zero', !ap?.unseen);
     }
 }
 
@@ -1045,8 +1116,8 @@ function renderApLog(log, ackSeq) {
 
 function renderAutopilot(s) {
     const ap = s.autopilot;
-    if (!ap) return;
     renderApStatus(ap);
+    if (!ap) return;
     if (ap.log_seq !== _apLogSeq) {     // something new was logged (or first load)
         _apLogSeq = ap.log_seq;
         fetchApLog();
@@ -1064,9 +1135,17 @@ document.getElementById('ap-ack')?.addEventListener('click', () => apPost('/api/
 // GATE CONTROL
 // ═══════════════════════════════════════════════════════════════════
 
-window.controlGate = function (gateId, action) {
-    sendCommand({ action: 'gate_control', gate_id: gateId, gate_action: action, rate: action === 'THROTTLE_FLOW' ? 1.0 : 3.5 });
-};
+document.getElementById('gate-list').addEventListener('click', event => {
+    const button = event.target.closest('[data-gate-action]');
+    if (!button) return;
+    const action = button.dataset.gateAction;
+    requestGateCommand({
+        action: 'gate_control',
+        gate_id: button.closest('[data-gate]').dataset.gate,
+        gate_action: action,
+        rate: action === 'THROTTLE_FLOW' ? 1.0 : 3.5,
+    });
+});
 
 // ═══════════════════════════════════════════════════════════════════
 // CONTROLS (guarded: panel missing ho to crash nahi hoga)
@@ -1093,11 +1172,21 @@ if (btnClear) {
 
 // Speed controls
 document.querySelectorAll('.speed-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-        document.querySelectorAll('.speed-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        const speed = parseFloat(btn.dataset.speed);
-        sendCommand({ action: 'set_speed', speed });
+    btn.addEventListener('click', async () => {
+        const speed = Number(btn.dataset.speed);
+        try {
+            const response = await fetch('/simulation/speed', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ speed }),
+            });
+            const result = await response.json();
+            if (response.ok && result.status === 'success' && simulationControlsEnabled) {
+                updateSimulationControls(true, result.speed);
+            }
+        } catch (error) {
+            console.error('Simulation speed could not be confirmed.', error);
+        }
     });
 });
 
@@ -1142,24 +1231,29 @@ canvas.addEventListener('mousemove', (e) => {
         panY = e.clientY - dragStartY;
     }
 
-    if (gridConfig && heatmapData && heatmapData.heatmap) {
+    const observation = currentObservation();
+    if (!heatmapData?.heatmap?.length || observationHasExpired(observation)) tooltip.classList.remove('visible');
+    if (!observationHasExpired(observation) && gridConfig && heatmapData?.heatmap?.length) {
         const rect = canvas.getBoundingClientRect();
-        const mx = (e.clientX - rect.left - panX) / zoomLevel;
-        const my = (e.clientY - rect.top - panY) / zoomLevel;
+        const mx = ((e.clientX - rect.left) * canvas.width / rect.width - panX) / zoomLevel;
+        const my = ((e.clientY - rect.top) * canvas.height / rect.height - panY) / zoomLevel;
         const cellX = Math.floor(mx / CELL_SIZE);
         const cellY = Math.floor(my / CELL_SIZE);
 
         if (cellX >= 0 && cellX < gridConfig.width && cellY >= 0 && cellY < gridConfig.height) {
             const density = heatmapData.heatmap[cellY] ? heatmapData.heatmap[cellY][cellX] || 0 : 0;
             const cellType = gridConfig.grid[cellY][cellX];
+            const zone = simulationState?.zone_densities?.find(z => z.cell_x === cellX && z.cell_y === cellY);
 
-            if (density > 0.1 || cellType !== 'empty') {
-                const los = density > 3.5 ? 'CRIT' : density > 2.17 ? 'F' : density > 1.54 ? 'E' : density > 1.08 ? 'D' : density > 0.43 ? 'C' : density > 0.31 ? 'B' : 'A';
+            const covered = observation.status === 'fresh' && observation.coverage?.[cellY]?.[cellX];
+            if (density > 0.1 || cellType !== 'empty' || covered) {
+                const los = zone?.los_level;
                 tooltip.innerHTML = `
                     <div class="tooltip-row"><span class="tooltip-label">Cell</span><span class="tooltip-value">(${cellX}, ${cellY})</span></div>
-                    <div class="tooltip-row"><span class="tooltip-label">Type</span><span class="tooltip-value">${cellType}</span></div>
-                    <div class="tooltip-row"><span class="tooltip-label">Density</span><span class="tooltip-value">${density.toFixed(2)} p/m²</span></div>
-                    <div class="tooltip-row"><span class="tooltip-label">LoS</span><span class="tooltip-value" style="color:${losToColor(los)}">${los}</span></div>
+                    <div class="tooltip-row"><span class="tooltip-label">Type</span><span class="tooltip-value">${escapeHtml(cellType)}</span></div>
+                    <div class="tooltip-row"><span class="tooltip-label">Cell source</span><span class="tooltip-value">${covered ? 'Observed' : 'Simulated'}</span></div>
+                    <div class="tooltip-row"><span class="tooltip-label">Smoothed density</span><span class="tooltip-value">${density.toFixed(2)} p/m²</span></div>
+                    ${los ? `<div class="tooltip-row"><span class="tooltip-label">LoS · ${sourceLabels[zone.source] || 'Simulated'}</span><span class="tooltip-value" style="color:${losToColor(los)}">${escapeHtml(los)}</span></div>` : ''}
                 `;
                 tooltip.style.left = (e.clientX + 12) + 'px';
                 tooltip.style.top = (e.clientY + 12) + 'px';
@@ -1188,27 +1282,43 @@ canvas.addEventListener('mouseleave', () => {
 // VISION PIPELINE CONTROLS
 // ═══════════════════════════════════════════════════════════════════
 
-btnVisionStart.addEventListener('click', () => {
-    fetch('/api/vision/start', { method: 'POST' })
-        .then(r => r.json())
-        .then(() => {
-            visionStatus.textContent = 'Live';
-            visionStatus.style.backgroundColor = '#10b981';
-            visionStatus.style.color = '#fff';
-        })
-        .catch(err => console.error(err));
+const visionCommandStatus = document.getElementById('vision-command-status');
+
+function captureOptions(payload = {}) {
+    const cameraId = cameraIdInput.value.trim();
+    return {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(cameraId ? { ...payload, camera_id: cameraId } : payload),
+    };
+}
+
+async function runVisionCommand(path, options, accepted, successMessage) {
+    try {
+        const response = await fetch(path, { method: 'POST', ...options });
+        const data = await response.json();
+        if (!response.ok || !accepted.includes(data.status)) {
+            const detail = data.detail || data.message;
+            visionCommandStatus.textContent = typeof detail === 'string' ? detail : 'Vision command was rejected.';
+            return;
+        }
+        visionCommandStatus.textContent = successMessage;
+    } catch (error) {
+        visionCommandStatus.textContent = 'Vision command could not be confirmed.';
+        console.error(error);
+    }
+}
+
+btnVisionStart.addEventListener('click', async () => {
+    btnVisionStart.disabled = true;
+    visionCommandStatus.textContent = 'Starting camera…';
+    await runVisionCommand('/api/vision/start', cameraIdInput.value.trim() ? captureOptions() : {}, [
+        'started', 'already_running',
+    ], 'Camera open. Waiting for a calibrated frame.');
+    btnVisionStart.disabled = false;
 });
 
-btnVisionStop.addEventListener('click', () => {
-    fetch('/api/vision/stop', { method: 'POST' })
-        .then(r => r.json())
-        .then(() => {
-            visionStatus.textContent = 'Stopped';
-            visionStatus.style.backgroundColor = '';
-            visionStatus.style.color = '';
-        })
-        .catch(err => console.error(err));
-});
+btnVisionStop.addEventListener('click', () =>
+    runVisionCommand('/api/vision/stop', {}, ['stopped'], 'Capture stopped.'));
 
 // ═══════════════════════════════════════════════════════════════════
 // VIDEO FILE PICKER & SCAN
@@ -1229,7 +1339,7 @@ function updateFileListUI() {
         const isFolder = !name.includes('.');
         const icon = isFolder ? '📂' : '🎬';
         html += `<div style="display:flex;justify-content:space-between;align-items:center;padding:2px 0;border-bottom:1px solid rgba(255,255,255,0.04);">`;
-        html += `<span style="color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px;" title="${p}">${icon} ${name}</span>`;
+        html += `<span style="color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px;" title="${escapeHtml(p)}">${icon} ${escapeHtml(name)}</span>`;
         html += `<span style="color:var(--text-dim);cursor:pointer;padding:0 4px;" onclick="removeVideoPath(${i})">✕</span>`;
         html += `</div>`;
     });
@@ -1296,7 +1406,7 @@ if (btnClearFiles) {
 const btnScanVideo = document.getElementById('btn-scan-video');
 const videoPathInput = document.getElementById('video-path-input');
 if (btnScanVideo) {
-    btnScanVideo.addEventListener('click', () => {
+    btnScanVideo.addEventListener('click', async () => {
         let allPaths = [...selectedVideoPaths];
         if (videoPathInput && videoPathInput.value.trim()) {
             const manual = videoPathInput.value.trim().split(',').map(p => p.trim()).filter(Boolean);
@@ -1310,23 +1420,11 @@ if (btnScanVideo) {
             return;
         }
 
-        btnScanVideo.textContent = '⏳ Loading...';
-        fetch('/api/vision/scan-video', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ paths: allPaths }),
-        })
-            .then(r => r.json())
-            .then(() => {
-                visionStatus.textContent = 'Scanning';
-                visionStatus.style.backgroundColor = '#f59e0b';
-                visionStatus.style.color = '#000';
-                btnScanVideo.textContent = '▶ Scan';
-            })
-            .catch(err => {
-                console.error(err);
-                btnScanVideo.textContent = '▶ Scan';
-            });
+        btnScanVideo.disabled = true;
+        visionCommandStatus.textContent = 'Starting replay…';
+        await runVisionCommand('/api/vision/scan-video', captureOptions({ paths: allPaths }),
+            ['scanning'], 'Replay started. Waiting for a calibrated frame.');
+        btnScanVideo.disabled = false;
     });
 }
 
@@ -1342,7 +1440,7 @@ function updateVisionDashboard(data) {
     const modeEl = document.getElementById('vision-mode');
     if (fpsEl) fpsEl.textContent = data.fps || '0';
     if (latencyEl) latencyEl.textContent = (data.latency_ms || 0) + 'ms';
-    if (modeEl) modeEl.textContent = data.mode || 'idle';
+    if (modeEl) modeEl.textContent = data.stream_status || data.mode || 'idle';
 
     const detEl = document.getElementById('vision-detections');
     if (detEl && data.detections) {
@@ -1364,23 +1462,6 @@ function updateVisionDashboard(data) {
         progressEl.parentElement.style.display = 'block';
     } else if (progressEl) {
         progressEl.parentElement.style.display = data.mode === 'video' || data.mode === 'batch' ? 'block' : 'none';
-    }
-
-    const vlmEl = document.getElementById('vlm-analysis');
-    if (vlmEl && data.vlm_analysis) {
-        const a = data.vlm_analysis;
-        const riskColors = { none: '#22c55e', low: '#4ade80', moderate: '#f59e0b', high: '#ef4444' };
-        const densityColors = { low: '#22c55e', moderate: '#f59e0b', high: '#f97316', critical: '#ef4444' };
-        let html = `<div class="vlm-row"><span>Density</span><span style="color:${densityColors[a.crowd_density] || '#64748b'}">${a.crowd_density || '—'}</span></div>`;
-        html += `<div class="vlm-row"><span>People Est.</span><span>${a.estimated_people ?? '—'}</span></div>`;
-        html += `<div class="vlm-row"><span>Stampede Risk</span><span style="color:${riskColors[a.stampede_risk] || '#64748b'}">${a.stampede_risk || '—'}</span></div>`;
-        if (a.safety_hazards && a.safety_hazards.length > 0) {
-            html += `<div class="vlm-hazards">⚠ ${a.safety_hazards.join(', ')}</div>`;
-        }
-        if (a.summary) {
-            html += `<div class="vlm-summary">${a.summary}</div>`;
-        }
-        vlmEl.innerHTML = html;
     }
 
     const modelEl = document.getElementById('vision-model-status');
@@ -1418,19 +1499,7 @@ function updateVisionDashboard(data) {
         }
     }
 
-    if (data.mode === 'idle') {
-        visionStatus.textContent = 'Stopped';
-        visionStatus.style.backgroundColor = '';
-        visionStatus.style.color = '';
-    } else if (data.mode === 'live') {
-        visionStatus.textContent = 'Live';
-        visionStatus.style.backgroundColor = '#10b981';
-        visionStatus.style.color = '#fff';
-    } else if (data.mode === 'video' || data.mode === 'batch') {
-        visionStatus.textContent = `Scanning ${data.video_name || ''}`;
-        visionStatus.style.backgroundColor = '#f59e0b';
-        visionStatus.style.color = '#000';
-    }
+
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1462,11 +1531,16 @@ async function applyIngress(partial) {
 function updateIngressReadout(data) {
     const el = document.getElementById('es-readout');
     if (!el || !data) return;
-    const perHour = data.current_rate_per_hour ?? 0;
     const cfg = data.config || {};
+    if (cfg.profile_type === 'unavailable') {
+        el.textContent = 'Measured arrival profile unavailable.';
+        return;
+    }
+    const perHour = data.current_rate_per_hour ?? 0;
     const src = cfg.sensor_id ?? cfg.source ?? 'sensor data';
     const state = data.enabled === false ? ' · paused' : '';
-    el.textContent = `${Math.round(perHour).toLocaleString()} arrivals/hr · ${src}${state}`;
+    const profile = cfg.profile_type === 'measured_per_gate' ? 'Measured profile' : 'Simulation profile';
+    el.textContent = `${profile} · ${Math.round(perHour).toLocaleString()} arrivals/hr · ${src}${state}`;
 }
 
 function refreshIngressReadout() {
@@ -1544,10 +1618,8 @@ async function checkConfig() {
             const cfg = await res.json();
             if (cfg.vision_enabled === false) {
                 const pVision = document.getElementById('panel-vision');
-                const pVlm = document.getElementById('panel-vlm');
                 const pDetections = document.getElementById('panel-detections');
                 if (pVision) pVision.style.display = 'none';
-                if (pVlm) pVlm.style.display = 'none';
                 if (pDetections) pDetections.style.display = 'none';
             }
         }
@@ -1563,5 +1635,6 @@ async function checkConfig() {
 checkConfig();
 fetchApLog();
 initEventSetup();
+updateAllUI();
 initWebSocket();
 requestAnimationFrame(draw);

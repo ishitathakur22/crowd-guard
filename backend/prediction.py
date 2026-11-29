@@ -50,22 +50,6 @@ PILEUP_DENSITY = 2.17
 _NEIGHBOURS8 = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
 
-def _local_max(field: np.ndarray, r: int = 1) -> np.ndarray:
-    """
-    Local density, as the one shared measure defined in `density.local_density`.
-
-    This used to take the *maximum* of each cell's neighbourhood while the live
-    analyzer reported a per-cell count, so a warning's "density" and the LoS label
-    printed beside it were two different quantities. Both now go through the same
-    function, so a threshold means the same thing on either side.
-
-    The neighbourhood look is still what makes the comparison robust: forecast agents
-    drift a cell or two from where the live ones stand, so a smoothed window agrees
-    better than a single cell would.
-    """
-    return local_density(field, r)
-
-
 class PredictionEngine:
     """
     Predictive forecast engine for crowd simulation.
@@ -78,7 +62,7 @@ class PredictionEngine:
         self.width = width
         self.height = height
         self.rng = rng or Rng()
-        self.density_analyzer = DensityAnalyzer(width, height)
+        self.density_analyzer = DensityAnalyzer(width, height, local_radius=1)
 
         # Forecast configuration
         self.horizon_minutes = 15
@@ -153,6 +137,8 @@ class PredictionEngine:
 
         # Ingress. Set by the simulation engine; None disables arrival injection.
         self.arrival_model = None
+        self.measured_arrivals = None
+        self.gate_ids = ()
         self.gate_positions: List[Point] = []
 
         # Per-cell forecast summaries filled by forecast(): earliest time (sec after the
@@ -197,13 +183,26 @@ class PredictionEngine:
         gates: List[Point],
         exits: List[Point],
         sim_time_sec: float = 0.0,
+        *,
+        initial_density: Optional[np.ndarray] = None,
+        arrival_start_sec: Optional[float] = None,
+        allow_demo_arrivals: bool = True,
+        allow_measured_arrivals: bool = True,
     ) -> List[PredictionSnapshot]:
-        """Run the configured forward model. See `spatial_model`."""
+        """Run a simulated forecast or seed the continuum directly from counts."""
+        self.exceedance = None
+        self.final_sigma = None
+        if initial_density is not None:
+            initial_density = np.asarray(initial_density, dtype=np.float64)
+            if (initial_density.shape != (self.height, self.width)
+                    or not np.isfinite(initial_density).all() or (initial_density < 0).any()):
+                raise ValueError("initial_density must be a finite nonnegative venue grid")
+        options = {"initial_density": initial_density, "arrival_start_sec": arrival_start_sec,
+                   "allow_demo_arrivals": allow_demo_arrivals,
+                   "allow_measured_arrivals": allow_measured_arrivals}
         if self.ensemble_replicates and self.ensemble_replicates > 1:
-            return self._forecast_ensemble(agents, grid, walls, gates, exits, sim_time_sec)
-        if self.spatial_model == "particles":
-            return self._forecast_particles(agents, grid, walls, gates, exits, sim_time_sec)
-        return self._forecast_continuum(agents, grid, walls, gates, exits, sim_time_sec)
+            return self._forecast_ensemble(agents, grid, walls, gates, exits, sim_time_sec, **options)
+        return self._run_once(agents, grid, walls, gates, exits, sim_time_sec, **options)
 
     # ─────────────────────────────────────────────
     # CONTINUUM FORECAST
@@ -335,7 +334,7 @@ class PredictionEngine:
         """Build a PredictionSnapshot from a density grid."""
         hazards = self.density_analyzer.detect_hazards(raw_density)
         zones = self.density_analyzer.classify_zones(raw_density)
-        max_d = float(raw_density.max()) if raw_density.size else 0.0
+        max_d = float(local_density(raw_density).max()) if raw_density.size else 0.0
         critical_count = sum(
             1 for h in hazards
             if h.severity in (AlertSeverity.CRITICAL, AlertSeverity.EMERGENCY)
@@ -349,20 +348,27 @@ class PredictionEngine:
         )
 
     def _forecast_continuum(self, agents, grid, walls, gates, exits,
-                            sim_time_sec: float = 0.0):
+                            sim_time_sec: float = 0.0, *, initial_density=None,
+                            arrival_start_sec=None, allow_demo_arrivals=True,
+                            allow_measured_arrivals=True):
         """
         Advect a density field to the exits. Mass-conserving, O(cells) per step.
 
         State is people per 1 m2 cell - the same quantity the live analyzer reports,
         so the two are directly comparable.
         """
-        live = [a for a in agents if a.status != "arrived"]
-        if not live:
-            self.reset_forecast()
-            return []
-
         h, w = self.height, self.width
         free = ~self._build_wall_mask(grid)
+        measured = self.measured_arrivals if allow_measured_arrivals else None
+        if initial_density is not None:
+            rho = np.where(free, initial_density, 0.0).ravel()
+        else:
+            live = [a for a in agents if a.status != "arrived"]
+            if not live and measured is None:
+                self.reset_forecast()
+                return []
+            rho = self.density_analyzer.compute_raw_density(live).ravel()
+        arrival_start = sim_time_sec if arrival_start_sec is None else arrival_start_sec
         _pot, downhill_exit = self._build_potential(free, exits, "exit")
         concession_cells = self._concession_cells(grid)
         if concession_cells and self.detour_fraction > 0:
@@ -376,13 +382,8 @@ class PredictionEngine:
         flat_exit = downhill_exit.ravel()
         flat_conc = downhill_conc.ravel() if downhill_conc is not None else None
 
-        rho = np.zeros(n_cells, dtype=np.float64)
         rho_conc = np.zeros(n_cells, dtype=np.float64)
         holding = np.zeros(n_cells, dtype=np.float64)
-
-        cx = np.clip(np.array([a.pos.x for a in live]).astype(np.int32), 0, w - 1)
-        cy = np.clip(np.array([a.pos.y for a in live]).astype(np.int32), 0, h - 1)
-        np.add.at(rho, cy * w + cx, 1.0)
 
         exit_cells = [int(e.y) * w + int(e.x) for e in exits
                       if 0 <= int(e.y) < h and 0 <= int(e.x) < w]
@@ -400,6 +401,8 @@ class PredictionEngine:
         snapshots = []
         grids = []
         backlog = 0.0
+        next_gate = 0
+        measured_backlog = np.zeros(len(gate_cells), dtype=np.int64)
         release_rate = min(1.0, self.sim_dt / max(self.dwell_sec, self.sim_dt))
         carry_exit = np.zeros(n_cells, dtype=np.float64)
         carry_conc = np.zeros(n_cells, dtype=np.float64)
@@ -408,7 +411,21 @@ class PredictionEngine:
             present = rho + rho_conc + holding
 
             # Inject arrivals at the gates, splitting off detours.
-            if self.arrival_model is not None and gate_cells:
+            if measured is not None and gate_cells:
+                expected = measured.expected_by_gate(
+                    arrival_start + step * self.sim_dt, self.sim_dt
+                )
+                for gate_idx, ((gy, gx), gate_id) in enumerate(zip(gate_cells, self.gate_ids)):
+                    rate = expected.get(gate_id, 0.0)
+                    measured_backlog[gate_idx] += self.rng.gen.poisson(rate) if rate > 0 else 0
+                    gi = gy * w + gx
+                    count = min(int(measured_backlog[gate_idx]), max(0, int(self.jam_density - present[gi])))
+                    if count:
+                        rho[gi] += count
+                        present[gi] += count
+                        measured_backlog[gate_idx] -= count
+            elif (initial_density is None and allow_demo_arrivals
+                  and self.arrival_model is not None and gate_cells):
                 elapsed = (step + 1) * self.sim_dt
                 # Drawn, not expected. Using `arrivals_in` here made the forecast a
                 # deterministic function of the current state, so every ensemble
@@ -422,8 +439,9 @@ class PredictionEngine:
                 backlog += float(self.rng.gen.poisson(expected)) if expected > 0 else 0.0
                 wanting = int(backlog)
                 admitted = 0
-                for k in range(wanting):
-                    gy, gx = gate_cells[k % len(gate_cells)]
+                for _ in range(wanting):
+                    gy, gx = gate_cells[next_gate]
+                    next_gate = (next_gate + 1) % len(gate_cells)
                     gi = gy * w + gx
                     if present[gi] >= self.jam_density:
                         continue   # gate jammed; this arrival waits outside
@@ -465,8 +483,14 @@ class PredictionEngine:
             # busy-MAE from 1.526 to 1.525 - noise - so exit capacity is not the
             # source of the over-drain and the simpler behaviour is kept.
             rho[exit_mask] = 0.0
-            np.clip(rho, 0.0, self.jam_density, out=rho)
-            np.clip(rho_conc, 0.0, self.jam_density, out=rho_conc)
+            if initial_density is None:
+                np.clip(rho, 0.0, self.jam_density, out=rho)
+                np.clip(rho_conc, 0.0, self.jam_density, out=rho_conc)
+            else:
+                # Jam density controls movement into full cells. A measured seed can
+                # exceed it, and those people still have to leave through an exit.
+                np.maximum(rho, 0.0, out=rho)
+                np.maximum(rho_conc, 0.0, out=rho_conc)
 
             if (step + 1) % snapshot_every == 0:
                 time_offset = (step + 1) * self.sim_dt
@@ -480,13 +504,23 @@ class PredictionEngine:
         self.last_forecast_grids = grids
         return snapshots
 
-    def _run_once(self, agents, grid, walls, gates, exits, sim_time_sec):
+    def _run_once(self, agents, grid, walls, gates, exits, sim_time_sec,
+                  *, initial_density=None, arrival_start_sec=None, allow_demo_arrivals=True,
+                  allow_measured_arrivals=True):
         """One pass of the configured forward model."""
-        if self.spatial_model == "particles":
-            return self._forecast_particles(agents, grid, walls, gates, exits, sim_time_sec)
-        return self._forecast_continuum(agents, grid, walls, gates, exits, sim_time_sec)
+        if (initial_density is None and (self.measured_arrivals is None or not allow_measured_arrivals)
+                and self.spatial_model == "particles"):
+            return self._forecast_particles(
+                agents, grid, walls, gates, exits, sim_time_sec,
+                allow_demo_arrivals=allow_demo_arrivals,
+            )
+        return self._forecast_continuum(
+            agents, grid, walls, gates, exits, sim_time_sec,
+            initial_density=initial_density, arrival_start_sec=arrival_start_sec,
+            allow_demo_arrivals=allow_demo_arrivals, allow_measured_arrivals=allow_measured_arrivals,
+        )
 
-    def _forecast_ensemble(self, agents, grid, walls, gates, exits, sim_time_sec):
+    def _forecast_ensemble(self, agents, grid, walls, gates, exits, sim_time_sec, **options):
         """
         Run the horizon K times and report the spread as a probability map.
 
@@ -513,7 +547,7 @@ class PredictionEngine:
         primary = None
 
         for i in range(k):
-            snapshots = self._run_once(agents, grid, walls, gates, exits, sim_time_sec)
+            snapshots = self._run_once(agents, grid, walls, gates, exits, sim_time_sec, **options)
             if i == 0:
                 primary = snapshots
                 primary_grids = list(self.last_forecast_grids or [])
@@ -524,7 +558,7 @@ class PredictionEngine:
 
             peak = np.zeros((h, w), dtype=np.float64)
             for _t, g in grids:
-                np.maximum(peak, g, out=peak)
+                np.maximum(peak, local_density(g), out=peak)
             exceed_hits += (peak >= PILEUP_DENSITY)
             final_grids.append(grids[-1][1])
 
@@ -541,7 +575,8 @@ class PredictionEngine:
             self.final_sigma = np.zeros((h, w), dtype=np.float64)
 
         # Restore the primary pass: the replicates are a measurement, not the result.
-        self.last_forecast_grids = primary_grids if primary is not None else []
+        self.last_forecast_grids = primary_grids
+        self._build_eta_maps(primary_grids, sim_time_sec)
         return primary or []
 
     def _forecast_particles(
@@ -552,6 +587,8 @@ class PredictionEngine:
         gates: List[Point],
         exits: List[Point],
         sim_time_sec: float = 0.0,
+        *,
+        allow_demo_arrivals: bool = True,
     ) -> List[PredictionSnapshot]:
         """
         Run a cloned simulation forward and return prediction snapshots.
@@ -584,7 +621,7 @@ class PredictionEngine:
         for step in range(total_steps):
             self._step(state, wall_mask)
 
-            if self.arrival_model is not None and spawn_routes:
+            if allow_demo_arrivals and self.arrival_model is not None and spawn_routes:
                 elapsed = (step + 1) * self.sim_dt
                 expected = self.arrival_model.arrivals_in(
                     sim_time_sec + elapsed, self.sim_dt
@@ -629,7 +666,7 @@ class PredictionEngine:
         eta = np.full((h, w), np.inf)
         peak = np.zeros((h, w))
         for t, g in grids:
-            lm = _local_max(g)
+            lm = local_density(g)
             peak = np.maximum(peak, lm)
             newly = (lm >= PILEUP_DENSITY) & np.isinf(eta)
             eta[newly] = t
@@ -637,13 +674,14 @@ class PredictionEngine:
         self.forecast_made_at = sim_time_sec
 
     def early_warnings(self, raw_density: np.ndarray, sim_time_sec: float,
-                       limit: int = 8, cluster_radius: float = 4.0) -> list:
+                       limit: int = 8, cluster_radius: float = 4.0,
+                       *, walkable: Optional[np.ndarray] = None) -> list:
         """
         Zones expected to pile up (>= PILEUP_DENSITY) within the forecast horizon, soonest
         first. Zones already there report eta_sec = 0. Nearby cells are merged so one
         crowd shows as one warning instead of dozens.
         """
-        live_lm = _local_max(raw_density)
+        live_lm = local_density(raw_density)
         if self.forecast_eta is None:
             eta = np.full(raw_density.shape, np.inf)
             peak = live_lm.copy()
@@ -652,6 +690,8 @@ class PredictionEngine:
             eta = np.maximum(self.forecast_eta - age, 0.0)   # inf stays inf
             peak = np.maximum(self.forecast_peak, live_lm)
         eta = np.where(live_lm >= PILEUP_DENSITY, 0.0, eta)
+        if walkable is not None:
+            eta = np.where(walkable, eta, np.inf)
 
         ys, xs = np.where(np.isfinite(eta))
         if len(ys) == 0:
@@ -668,11 +708,10 @@ class PredictionEngine:
                 "cell_x": x,
                 "cell_y": y,
                 "eta_sec": round(float(eta[y, x]), 0),
-                # Bodies do not fit above ~5 people/m² (see cell_capacity); anything higher is
-                # a forecast artefact, so never report it as a real density.
-                "peak_density": round(min(float(peak[y, x]), self.cell_capacity), 2),
-                "current_density": round(float(raw_density[y, x]), 2),
-                "local_density": round(float(live_lm[y, x]), 2),   # busiest cell within 1 cell, right now
+                "peak_density": round(float(peak[y, x]), 2),
+                "current_breach": bool(live_lm[y, x] >= PILEUP_DENSITY),
+                "current_density": round(float(live_lm[y, x]), 2),
+                "local_density": round(float(live_lm[y, x]), 2),
             })
             if len(picked) >= limit:
                 break
@@ -839,23 +878,7 @@ class PredictionEngine:
 
     def _capture_snapshot(self, s: "_ForecastState", time_offset: float) -> PredictionSnapshot:
         """Capture density state at a forecast timestep."""
-        raw_density = s.density_grid()
-        hazards = self.density_analyzer.detect_hazards(raw_density)
-        zones = self.density_analyzer.classify_zones(raw_density)
-
-        max_d = float(raw_density.max()) if raw_density.size > 0 else 0.0
-        critical_count = sum(
-            1 for h in hazards
-            if h.severity in (AlertSeverity.CRITICAL, AlertSeverity.EMERGENCY)
-        )
-
-        return PredictionSnapshot(
-            timestamp_offset_sec=round(time_offset, 1),
-            hazard_zones=hazards[:20],   # Cap to prevent massive payloads
-            zone_densities=zones[:50],
-            max_density=round(max_d, 2),
-            critical_zone_count=critical_count,
-        )
+        return self._snapshot_from_density(s.density_grid(), time_offset)
 
 
 def _blur3(field: np.ndarray) -> np.ndarray:

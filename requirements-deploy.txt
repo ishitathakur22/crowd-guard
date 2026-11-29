@@ -1,16 +1,21 @@
-# Crowd Guard — deployment dependencies (Render, ENABLE_VISION=0)
-#
-# The simulation, physics, forecasting, Recommended Actions and Autopilot all run
-# headless; the vision stack (torch / ultralytics / opencv) is excluded to stay
-# inside Render's 512 MB free-tier allowance. This is also what makes a cold start
-# take about a minute rather than several.
-#
-# Pinned exactly, and all five verified importable in the reference environment.
-# Deliberately absent: torch, torchvision, ultralytics, opencv-python (vision),
-# filterpy and timm (unused at runtime).
+# CrowdGuard simulation-only deployment, Python 3.12 or later.
+# Keep the Render runtime compatible with these pins.
 
 numpy==2.5.5
 pydantic==2.14.4
 fastapi==0.165.0
 uvicorn==0.54.0
 websockets==17.4
+
+# Transitive dependencies for the simulation and API on Python 3.12.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+h11==0.16.0
+idna==3.20
+opentelemetry-api==1.45.2
+pydantic-core==2.50.5
+starlette==1.10.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5

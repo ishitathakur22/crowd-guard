@@ -7,16 +7,6 @@ import numpy as np
 import torch
 import logging
 
-try:
-    from ultralytics import YOLO
-except ImportError:
-    YOLO = None
-
-try:
-    from llama_cpp import Llama
-except ImportError:
-    Llama = None
-
 from .model_manager import model_manager
 
 logger = logging.getLogger("VisionModels")
@@ -66,8 +56,10 @@ class YOLOWorker(BaseVisionModel):
         model_manager.register(task_name, "yolo", model_path)
 
     def load(self):
-        if YOLO is None:
-            logger.warning("ultralytics not installed. YOLOWorker disabled.")
+        try:
+            from ultralytics import YOLO
+        except (ImportError, OSError) as exc:
+            logger.warning("Ultralytics could not be imported: %s", exc)
             return False
 
         def _loader():
@@ -90,7 +82,7 @@ class YOLOWorker(BaseVisionModel):
         if self.track:
             results = self.model.track(
                 frame, classes=self.classes, conf=self.conf,
-                persist=True, verbose=False,
+                tracker="bytetrack.yaml", persist=True, verbose=False,
             )
         else:
             results = self.model(frame, classes=self.classes, conf=self.conf, verbose=False)
@@ -108,12 +100,12 @@ class YOLOWorker(BaseVisionModel):
             # `.cpu().numpy()` three times per box - xyxy, conf and cls - and each of
             # those forces a device synchronisation. At 40 people per frame that was
             # about 120 syncs per model per frame, which dwarfed the inference itself.
-            data = boxes.data.cpu().numpy()
-            has_ids = boxes.id is not None
-            ids = boxes.id.cpu().numpy().astype(int) if has_ids else None
-
-            for row_idx in range(data.shape[0]):
-                x1, y1, x2, y2, conf, cls = data[row_idx][:6]
+            host_boxes = boxes.cpu().numpy()
+            ids = host_boxes.id
+            for row_idx, (coordinates, conf, cls) in enumerate(
+                zip(host_boxes.xyxy, host_boxes.conf, host_boxes.cls)
+            ):
+                x1, y1, x2, y2 = coordinates
                 cls = int(cls)
                 det = {
                     "task": self.task_name,
@@ -133,6 +125,12 @@ class YOLOWorker(BaseVisionModel):
         model_manager.record_inference(self.task_name, latency)
 
         return detections
+
+    def reset_tracking(self):
+        """Start with fresh tracks when the capture source changes."""
+        predictor = getattr(self.model, "predictor", None)
+        for tracker in getattr(predictor, "trackers", ()):
+            tracker.reset()
 
 
 # VLM WORKER (SmolVLM2 2.2B via llama-cpp-python)
@@ -170,8 +168,10 @@ class VLMWorker:
         model_manager.register("vlm", "vlm", model_path)
 
     def load(self):
-        if Llama is None:
-            logger.warning("llama-cpp-python not installed. VLMWorker disabled.")
+        try:
+            from llama_cpp import Llama
+        except (ImportError, OSError) as exc:
+            logger.warning("llama-cpp-python could not be imported: %s", exc)
             return False
         if not os.path.exists(self.mmproj_path):
             logger.error(f"VLM mmproj file not found: {self.mmproj_path}")

@@ -108,15 +108,20 @@ class VisionAggregator:
         metres in the venue. Four non-collinear pairs determine the transform, which
         is what corrects a camera looking down at an angle.
         """
-        if len(reference_points_img) < 4 or len(reference_points_grid) < 4:
-            logger.warning("Calibration needs at least four point pairs.")
+        try:
+            pts_src = np.asarray(reference_points_img, dtype=np.float32)
+            pts_dst = np.asarray(reference_points_grid, dtype=np.float32)
+            if (
+                pts_src.ndim != 2 or pts_src.shape != pts_dst.shape
+                or pts_src.shape[0] < 4 or pts_src.shape[1] != 2
+                or not np.all(np.isfinite(pts_src)) or not np.all(np.isfinite(pts_dst))
+            ):
+                return False
+            matrix, _status = cv2.findHomography(pts_src, pts_dst)
+        except (TypeError, ValueError, cv2.error):
             return False
 
-        pts_src = np.array(reference_points_img, dtype=np.float32)
-        pts_dst = np.array(reference_points_grid, dtype=np.float32)
-        matrix, _status = cv2.findHomography(pts_src, pts_dst)
-
-        if matrix is None or not np.all(np.isfinite(matrix)):
+        if matrix is None or not np.all(np.isfinite(matrix)) or np.linalg.matrix_rank(matrix) < 3:
             logger.warning("Homography could not be solved from those points.")
             return False
 
@@ -186,7 +191,7 @@ class VisionAggregator:
     # ── aggregation ───────────────────────────────────────────────
 
     def aggregate(self, frame_id: int, yolo_results: list, depth_map: np.ndarray = None,
-                  vlm_analysis: dict = None, in_plan: bool = True):
+                  vlm_analysis: dict = None, in_plan: bool = True, *, deduplicate: bool = True):
         """
         Merge detections from every model into one list of grid agents.
 
@@ -195,7 +200,7 @@ class VisionAggregator:
         which built a false density ridge along the edges — exactly where the gate
         zones and the early warnings are.
         """
-        detections = dedupe(yolo_results)
+        detections = dedupe(yolo_results) if deduplicate else yolo_results
 
         if not detections:
             return []
@@ -212,8 +217,8 @@ class VisionAggregator:
                 # Stable when the caller supplies tracked detections; falls back to a
                 # positional id only when no tracker ran, which is stated in the docstring.
                 "id": det.get("track_id", f"det_{frame_id}_{len(agents)}"),
-                "x": round(float(gx), 2),
-                "y": round(float(gy), 2),
+                "x": float(gx),
+                "y": float(gy),
                 "type": det.get("task", "unknown"),
                 "class_id": det.get("class"),
                 "class_name": det.get("class_name", ""),

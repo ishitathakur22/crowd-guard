@@ -1,0 +1,83 @@
+# CrowdGuard deployment and edge pilot
+
+## Simulation-only release check
+
+Use Python 3.12.10 to reproduce the Render runtime. From the repository root, create a fresh virtual environment and run the dependency and server checks.
+
+**Windows PowerShell**
+
+```powershell
+py -3.12 -m venv .venv-deploy
+.\.venv-deploy\Scripts\python.exe -m pip install -r requirements-deploy.txt
+.\.venv-deploy\Scripts\python.exe -m pip check
+.\.venv-deploy\Scripts\python.exe scripts/smoke_deploy.py
+```
+
+**macOS or Linux**
+
+```bash
+python3.12 -m venv .venv-deploy
+./.venv-deploy/bin/python -m pip install -r requirements-deploy.txt
+./.venv-deploy/bin/python -m pip check
+./.venv-deploy/bin/python scripts/smoke_deploy.py
+```
+
+The smoke test starts the ASGI app on an ephemeral loopback port with vision disabled. It checks readiness, configuration, and simulation state over HTTP, then verifies that the WebSocket streams a venue map and an advancing simulation tick. It stops the server at the end.
+
+## Local shadow pilot
+
+1. Confirm the venue’s permission to process footage and record who can view clips, calibration files, observations, and logs. Set retention and deletion periods for each. Keep actual venue data in approved edge storage outside the checkout. Use a synthetic source to test startup and ingest until this is in place.
+2. Provision the edge profile from the repository root. On Windows run `setup.bat --cuda` or `setup.bat --cpu`. On macOS or Linux run `./setup.sh --vision`, or use `./setup.sh --cuda` on Linux for the CUDA 12.8 profile. Keep a record of the device, resolved dependencies and detector checkpoint hashes. The default edge setup installs the two detectors. VLM experiments require separate provisioning.
+3. Configure the measured floor plan and gate rates with `CROWD_VENUE_LAYOUT` and `CROWD_GATE_ARRIVALS`. Set `CROWDGUARD_CALIBRATION_PATH` to a JSON file in approved local storage. Use the calibration steps below before starting observation.
+4. Set `CROWDGUARD_PILOT=1`, `ENABLE_VISION=1`, and `YOLO_AUTOINSTALL=False`. Bind to `127.0.0.1` and use the dashboard on the same machine. If a separate capture service submits observations, provision `CROWDGUARD_VISION_TOKEN` via the approved secret store. The token is for posting observations and ending their sessions.
+
+**Windows PowerShell**
+
+```powershell
+$env:CROWDGUARD_PILOT = '1'
+$env:CROWDGUARD_CALIBRATION_PATH = '<approved-directory>\calibration.json'
+$env:ENABLE_VISION = '1'
+$env:YOLO_AUTOINSTALL = 'False'
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8001
+```
+
+**macOS or Linux**
+
+```bash
+CROWDGUARD_PILOT=1 ENABLE_VISION=1 YOLO_AUTOINSTALL=False \
+  CROWDGUARD_CALIBRATION_PATH=/path/to/approved-directory/calibration.json \
+  ./.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001
+```
+
+Open the local dashboard and record the camera ID, source, resolution, calibration revision, venue layout, model versions and measured coverage used during the trial. Check camera-backed operations in shadow mode. Record proposed gate actions alongside staff observations for later review.
+
+## Calibrate a fixed camera
+
+Submit measured floor correspondences to `POST /api/vision/calibration` while capture is stopped. Send the source's `camera_id` and capture `frame_size` as `[width, height]`. Pair at least four `reference_points_img` in pixels with their `reference_points_grid` on the venue's one-metre grid. Set `coverage_polygon_grid` to the visible floor boundary, keeping all vertices inside the declared camera view.
+
+Send independent `check_points_img` and `check_points_grid` to quantify projection error. Check `fusion_ready`, `calibration_revision` and `check_rmse_m` in the response, and compare the error with the trial's agreed threshold. Start the webcam via `POST /api/vision/start` with the same `camera_id`. For a clip from that fixed camera, send `camera_id` alongside `paths` to `POST /api/vision/scan-video`. The capture reports preview until camera identity and decoded resolution match the saved calibration.
+
+An approved external capture adapter can send person foot positions in venue grid coordinates to `POST /ingest/vision`. Send the bearer token with `camera_id`, `session_id`, a rising `sequence`, capture `timestamp` in Unix seconds, the calibrated `frame_size`, `calibration_revision` and `detections`. Each detection carries `x`, `y`, `confidence` and optional `track_id`. An empty list represents a valid empty frame. End the session with `DELETE /ingest/vision/{session_id}` when capture stops.
+
+## Export evaluation inputs
+
+Run the export with the edge environment active. Keep input footage, tracking exports and independent annotations in the approved trial directory.
+
+```bash
+python scripts/export_vision.py observations --video venue.mp4 --calibration calibration.json --out detections.jsonl
+python scripts/export_vision.py mot --images MOT-sequence/img1 --out tracks.txt
+```
+
+The observations command exports media timestamps and calibrated person positions for `scripts/eval_venue.py`. The MOT command exports bounding boxes, confidences and IDs for evaluation against annotated sequences. Record precision, recall, MOTA, IDF1 and per-frame latency for the default checkpoint. If those metrics miss the trial's targets, evaluate a larger local checkpoint on the same sequences via `--weights` and record the device and model versions.
+
+## Review and recovery
+
+| Situation | Operator and engineering check |
+| --- | --- |
+| Stream stops or freezes | Check that frame age rises and the dashboard marks fallback. Confirm predictions and warnings no longer present the old observation as current. Stop the capture if it fails to recover. |
+| Camera is moved, resolution changes or calibration drifts | Withdraw that source from use. Repeat image-to-floor calibration and verification with independently measured check points, then start a new source session. |
+| Replay is cancelled or ends | Check that prior frames expire and that restarting replay begins a new session. Confirm that elapsed wall time and video time are visible and interpreted consistently. |
+| UI disagrees with staff | Record the timestamp, covered zone, observation age, relevant warning ID and staff count. Preserve only the data permitted by the trial policy. Review before any operational decisions rely on the system. |
+| Edge process needs rollback | Stop capture and the server, restore the recorded code, model and configuration versions, and rerun the smoke and recovery checks. Keep the previous package/config versions available for the trial. |
+
+Compare held-out forecasts against persistence using the same observable area and horizon. Log missed events, false alerts, lead times, frame age, dropped frames, p95 frame-to-dashboard latency, peak VRAM and peak resident memory. Measure one camera first and repeat under realistic load before expanding. Set thresholds and decide how operators will compare current conditions with staff measurements before the trial. Connecting venue alerting or gate-control systems is a separate deployment step.

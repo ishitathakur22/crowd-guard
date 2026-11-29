@@ -1,369 +1,376 @@
-import cv2
-import time
-import os
-import asyncio
-import logging
-from concurrent.futures import ThreadPoolExecutor
-import json
-import threading
-from typing import Callable, Optional
+"""Person detection and replay adapters for the shared observation stream."""
 
-from .models import YOLOWorker, VLMWorker
+import asyncio
+import json
+import logging
+import os
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from math import isfinite
+from pathlib import Path
+from uuid import uuid4
+
+import cv2
+
+from ..observations import ObservationFrame, ObservationPerson
 from .aggregator import VisionAggregator
+from .calibration import CameraCalibration
 from .model_manager import model_manager
+from .models import YOLOWorker
 
 logger = logging.getLogger("VisionPipeline")
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# WEIGHTS DIRECTORY (relative to project root)
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-WEIGHTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "weights")
-
-
-def _w(filename: str) -> str:
-    """Resolve a weight filename to its full path."""
-    return os.path.join(WEIGHTS_DIR, filename)
+WEIGHTS_DIR = Path(__file__).resolve().parents[2] / "weights"
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
+LIVE_RETRY_SEC = 0.5
 
 
 class VisionPipeline:
-    """
-    Multi-model vision pipeline for real-time and recorded video analysis.
+    """Read a fixed camera or replay and publish one observation per decoded frame."""
 
-    Runs 4 YOLO models + 1 Depth model + 1 VLM concurrently per frame.
-    The VLM only runs on keyframes (every N frames) to avoid bottlenecking.
-    """
+    CALIBRATION_FILE = Path(__file__).resolve().parents[1] / "data" / "vision_calibration.json"
 
-    def __init__(self, source=0, grid_width=100.0, grid_height=100.0):
+    def __init__(self, source=0, grid_width=100.0, grid_height=100.0, *,
+                 calibration_path=None, person_weights=None, include_traffic=True):
+        if calibration_path is not None:
+            self.CALIBRATION_FILE = Path(calibration_path)
         self.source = source
-        self.cap = None
+        self.grid_size = (grid_width, grid_height)
         self.running = False
-        self.mode = "idle"  # idle | live | video | batch
-
+        self.mode = "idle"
+        self.stream_status = "idle"
+        self.cap = None
+        self.calibration = None
         self.aggregator = VisionAggregator(grid_width, grid_height)
         self._init_lock = threading.Lock()
+        self._stop_requested = asyncio.Event()
+        self._calibration_epoch = 0
 
-        # ━━━ YOLO Workers (using correct downloaded weights) ━━━
-        # Only ONE detector looks for people, and it tracks them.
-        #
-        # The previous stack ran three pedestrian detectors at once: "crowd"
-        # (classes=[0]), "flow" (classes=[0], on the segmentation model) and
-        # "anomaly" (classes=None, i.e. all 80 COCO classes including person).
-        # Nothing merged their output, so a single pedestrian became two or three
-        # grid agents and the detection count fed to the forecast was inflated
-        # accordingly. It also cost three letterbox/normalise passes over the same
-        # frame for one answer.
-        #
-        # "crowd" is kept because it is the cheapest model and person detection is
-        # the task that matters; "traffic" is kept because vehicles genuinely are a
-        # separate class the venue needs to see.
         self.workers = {
-            "crowd": YOLOWorker(_w("yolov8n.pt"), "crowd", classes=[0], track=True),
-            "traffic": YOLOWorker(_w("yolov8s.pt"), "traffic", classes=[2, 3, 5, 7]),
+            "crowd": YOLOWorker(str(person_weights or WEIGHTS_DIR / "yolov8n.pt"),
+                                "crowd", classes=[0], track=True),
         }
-
-        # Depth estimation was removed: MiDaS could not be loaded without a torch.hub
-        # trust prompt that blocks non-interactive startup, and nothing downstream
-        # ever consumed the result - `map_to_grid` explicitly ignored it. Keeping a
-        # worker whose output is discarded, behind a blocker, was dead weight.
-        # Restoring it would need a four-point ground-plane calibration first, at
-        # which point the depth map would still be relative rather than metric.
-
-        # ━━━ VLM Worker (SmolVLM2 2.2B Q4 on GPU) ━━━
-        self.vlm_worker = VLMWorker(
-            model_path=_w("SmolVLM2-2.2B-Instruct-Q4_K_M.gguf"),
-            mmproj_path=_w("mmproj-SmolVLM2-2.2B-Instruct-f16.gguf"),
-            n_gpu_layers=-1,
-        )
-        self.vlm_keyframe_interval = 30  # Run VLM every 30 frames
-        #: Retained so callers that set it do not fail; has no effect without depth.
-        self.use_depth = False
-
-        # Thread pool for concurrent inference
-        self.executor = ThreadPoolExecutor(max_workers=7)
-
-        # Callbacks
-        self.on_agents_detected: Optional[Callable] = None
-        self.on_vision_update: Optional[Callable] = None  # For dashboard metrics
-
-        # Metrics
+        if include_traffic:
+            self.workers["traffic"] = YOLOWorker(
+                str(WEIGHTS_DIR / "yolov8s.pt"), "traffic", classes=[2, 3, 5, 7],
+            )
+        self.executor = ThreadPoolExecutor(max_workers=len(self.workers))
+        self.on_observation = None
+        self.on_observation_lost = None
+        self.on_vision_update = None
         self.fps = 0.0
         self.frame_count = 0
-        self.total_frames = 0  # For video files
+        self.total_frames = 0
         self.last_vlm_analysis = None
-
-        # Batch queue
-        self._video_queue: list = []
-        self._current_video_name = ""
+        self.load_calibration()
 
     def initialize(self):
-        """
-        Load every model, returning a status dict.
-
-        This used to return None, and the API endpoint did
-        `result = await ...initialize(); if not result["loaded"]`, so
-        /api/vision/start and /api/vision/scan-video raised TypeError on *every*
-        call regardless of whether the models were fine. Returning the report is
-        what makes those endpoints work at all.
-
-        Loading is serialised under a lock: the endpoints run it through
-        `run_in_executor`, so two overlapping requests could previously load the same
-        models twice and double the VRAM footprint.
-        """
+        """Load only the detection workers. Narrative models are optional."""
         with self._init_lock:
-            logger.info("--- Initializing Vision Pipeline ---")
-            loaded, failed = {}, {}
-
+            loaded, unavailable = [], {}
             for name, worker in self.workers.items():
                 if worker.loaded or worker.load():
-                    loaded[name] = True
+                    loaded.append(name)
                 else:
-                    failed[name] = "load returned false"
-
-            if self.vlm_worker.loaded or self.vlm_worker.load():
-                loaded["vlm"] = True
-            else:
-                failed["vlm"] = "load returned false (llama-cpp-python not installed)"
-
-            # Person detection is the one capability the pipeline cannot work without.
-            usable = "crowd" in loaded
-            logger.info(
-                f"--- Initialized: {sorted(loaded)} loaded, {sorted(failed)} unavailable ---"
-            )
-
+                    unavailable[name] = "model could not be loaded"
             return {
-                "loaded": usable,
+                "loaded": "crowd" in loaded,
                 "models": sorted(loaded),
-                "unavailable": failed,
+                "unavailable": unavailable,
                 "device": model_manager.device,
             }
 
-    #: Where an operator-supplied calibration is kept between restarts.
-    CALIBRATION_FILE = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "data", "vision_calibration.json"
-    )
-
-    def load_calibration(self) -> bool:
-        """
-        Apply a saved four-point calibration, if one exists.
-
-        Stored as JSON so an operator can supply ground-truth points without editing
-        code or restarting into a hard-coded homography.
-        """
+    def load_calibration(self):
         try:
-            with open(self.CALIBRATION_FILE) as f:
-                data = json.load(f)
-            img = data["reference_points_img"]
-            grid = data["reference_points_grid"]
-        except (OSError, KeyError, json.JSONDecodeError, TypeError):
+            data = json.loads(Path(self.CALIBRATION_FILE).read_text(encoding="utf-8"))
+            if (data.get("grid_width"), data.get("grid_height")) != self.grid_size:
+                return False
+        except (OSError, ValueError, AttributeError):
             return False
-
-        ok = self.aggregator.calibrate(img, grid)
-        if ok:
-            logger.info("Applied saved vision calibration from %s", self.CALIBRATION_FILE)
-        return ok
-
-    def save_calibration(self, reference_points_img, reference_points_grid) -> bool:
-        """Validate, apply and persist a calibration. Returns False if unusable."""
-        if not self.aggregator.calibrate(reference_points_img, reference_points_grid):
-            return False
-        try:
-            os.makedirs(os.path.dirname(self.CALIBRATION_FILE), exist_ok=True)
-            with open(self.CALIBRATION_FILE, "w") as f:
-                json.dump(
-                    {
-                        "reference_points_img": reference_points_img,
-                        "reference_points_grid": reference_points_grid,
-                        "grid_width": self.aggregator.grid_width,
-                        "grid_height": self.aggregator.grid_height,
-                    },
-                    f,
-                    indent=2,
-                )
-        except OSError as exc:
-            logger.warning("Calibration applied but could not be saved: %s", exc)
+        calibration = CameraCalibration.from_data(data, self.grid_size)
+        if calibration is not None:
+            self.calibration = calibration
+            self.aggregator = calibration.aggregator
             return True
+        # Older calibration files may still be opened for inspection. They lack a
+        # camera identity, resolution and measured coverage, so only bound files fuse.
+        if any(key in data for key in ("camera_id", "frame_size", "coverage_polygon_grid")):
+            return False
+        return self.aggregator.calibrate(
+            data.get("reference_points_img"), data.get("reference_points_grid")
+        )
+
+    def save_calibration(self, reference_points_img, reference_points_grid, *,
+                         camera_id=None, frame_size=None, coverage_polygon_grid=None,
+                         check_points_img=None, check_points_grid=None):
+        data = {
+            "reference_points_img": reference_points_img,
+            "reference_points_grid": reference_points_grid,
+            "grid_width": self.grid_size[0],
+            "grid_height": self.grid_size[1],
+        }
+        if camera_id is None and frame_size is None and coverage_polygon_grid is None:
+            if check_points_img is not None or check_points_grid is not None:
+                return False
+            calibration = None
+            aggregator = VisionAggregator(*self.grid_size)
+            if not aggregator.calibrate(reference_points_img, reference_points_grid):
+                return False
+        else:
+            data.update(
+                camera_id=camera_id, frame_size=frame_size,
+                coverage_polygon_grid=coverage_polygon_grid,
+                check_points_img=check_points_img, check_points_grid=check_points_grid,
+            )
+            calibration = CameraCalibration.from_data(data, self.grid_size)
+            if calibration is None:
+                return False
+            aggregator = calibration.aggregator
+
+        path = Path(self.CALIBRATION_FILE)
+        temporary = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
+            ) as output:
+                temporary = Path(output.name)
+                json.dump(data, output, indent=2, allow_nan=False)
+            temporary.replace(path)
+        except (OSError, ValueError) as exc:
+            logger.warning("Calibration could not be saved: %s", exc)
+            return False
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self.calibration = calibration
+        self.aggregator = aggregator
+        self._calibration_epoch += 1
         return True
 
-    def calibration_status(self) -> dict:
+    def calibration_status(self):
+        calibration = self.calibration
         return {
             "calibrated": self.aggregator.is_calibrated,
             "proper_homography": self.aggregator.is_proper_homography,
-            "saved_file": os.path.exists(self.CALIBRATION_FILE),
-            "grid_width": self.aggregator.grid_width,
-            "grid_height": self.aggregator.grid_height,
-            "note": (
-                "A proper homography needs four point pairs measured on the floor. "
-                "Without one the pipeline assumes the frame covers the whole venue "
-                "with no perspective correction, which misplaces anyone further from "
-                "the camera."
-            ),
+            "fusion_ready": calibration is not None,
+            "camera_id": calibration.camera_id if calibration else None,
+            "frame_size": calibration.frame_size if calibration else None,
+            "coverage_polygon_grid": calibration.coverage if calibration else None,
+            "calibration_revision": calibration.revision if calibration else None,
+            "check_rmse_m": calibration.check_rmse_m if calibration else None,
+            "saved_file": Path(self.CALIBRATION_FILE).exists(),
+            "grid_width": self.grid_size[0],
+            "grid_height": self.grid_size[1],
         }
 
+    def matching_calibration(self, camera_id, frame_size):
+        calibration = self.calibration
+        if calibration and (calibration.camera_id, calibration.frame_size) == (camera_id, frame_size):
+            return calibration
+        return None
+
     def set_source(self, source):
-        """Change the video source (0=webcam, or file path string)."""
         self.source = source
 
-    async def start(self):
-        """Start processing the current video source."""
-        if self.running:
-            return
+    @staticmethod
+    async def open_capture(source):
+        cap = await asyncio.to_thread(cv2.VideoCapture, source)
+        if cap.isOpened():
+            return cap
+        cap.release()
+        return None
 
-        self.cap = cv2.VideoCapture(self.source)
-        if not self.cap.isOpened():
-            logger.error(f"Failed to open video source: {self.source}")
-            return
-
-        self.running = True
-        is_file = isinstance(self.source, str) and os.path.isfile(self.source)
-        self.mode = "video" if is_file else "live"
-        self._current_video_name = os.path.basename(self.source) if is_file else "Webcam"
-
-        if is_file:
-            self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        else:
-            self.total_frames = 0
-
-        logger.info(f"Vision Pipeline started — mode={self.mode}, source={self.source}")
-
-        # Calibration. The corners mapping below is an assumption, not calibration:
-        # it treats the frame as covering exactly the venue with no perspective
-        # correction, so anyone further from the camera maps to the same
-        # metres-per-pixel as the foreground. `calibrate()` with four measured ground
-        # points is the correct route and takes precedence when supplied.
-        frame_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
-        frame_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
-        if not self.aggregator.is_calibrated and not self.load_calibration():
-            self.aggregator.calibrate_from_corners(frame_w, frame_h)
-
-        self.frame_count = 0
-        fps_timer = time.time()
-        fps_frame_count = 0
-
-        while self.running:
-            ret, frame = self.cap.read()
-            if not ret:
-                if self.mode == "video":
-                    logger.info(f"Video '{self._current_video_name}' analysis complete.")
-                    self.running = False
-                    break
-                else:
-                    await asyncio.sleep(0.5)
-                    continue
-
-            self.frame_count += 1
-            fps_frame_count += 1
-            start_t = time.time()
-
-            # ━━━ Dispatch YOLO + Depth concurrently ━━━
-            loop = asyncio.get_running_loop()
-            yolo_tasks = [
-                loop.run_in_executor(self.executor, worker.predict, frame)
-                for worker in self.workers.values()
-            ]
-            # No depth worker: see the note in __init__.
-            depth_task = None
-
-            # ━━━ VLM on keyframes only ━━━
-            vlm_task = None
-            if self.frame_count % self.vlm_keyframe_interval == 0:
-                vlm_task = loop.run_in_executor(self.executor, self.vlm_worker.predict, frame)
-
-            # Wait for YOLO + Depth
-            yolo_results_raw = await asyncio.gather(*yolo_tasks)
-            depth_map = (await depth_task) if depth_task is not None else None
-
-            # Wait for VLM if it was dispatched
-            vlm_analysis = None
-            if vlm_task is not None:
-                vlm_analysis = await vlm_task
-                if vlm_analysis:
-                    self.last_vlm_analysis = vlm_analysis
-
-            # Flatten YOLO results
-            all_detections = []
-            for r in yolo_results_raw:
-                all_detections.extend(r)
-
-            # Aggregate
-            real_agents = self.aggregator.aggregate(
-                self.frame_count, all_detections, depth_map, vlm_analysis
-            )
-
-            # Inject into simulation
-            if self.on_agents_detected:
-                self.on_agents_detected(real_agents)
-
-            # Calculate FPS
-            elapsed = time.time() - fps_timer
-            if elapsed >= 1.0:
-                self.fps = round(fps_frame_count / elapsed, 1)
-                fps_frame_count = 0
-                fps_timer = time.time()
-
-            inference_ms = round((time.time() - start_t) * 1000, 1)
-
-            # Build detection summary for dashboard
-            det_summary = {}
-            for det in all_detections:
-                task = det["task"]
-                det_summary[task] = det_summary.get(task, 0) + 1
-
-            # Push vision update to frontend via callback
-            if self.on_vision_update:
+    def _status(self, status, session_id=None):
+        self.stream_status = status
+        if status != "streaming":
+            self.fps = 0.0
+            if session_id is not None and self.on_observation_lost is not None:
+                self.on_observation_lost(session_id)
+            if self.on_vision_update is not None:
                 self.on_vision_update({
-                    "fps": self.fps,
-                    "latency_ms": inference_ms,
-                    "frame": self.frame_count,
-                    "total_frames": self.total_frames,
-                    "mode": self.mode,
-                    "detections": det_summary,
-                    "total_detections": len(all_detections),
-                    "vlm_analysis": self.last_vlm_analysis,
-                    "model_manager": model_manager.get_status(),
+                    "stream_status": status, "mode": self.mode, "fps": 0,
+                    "frame": self.frame_count, "total_frames": self.total_frames,
                 })
 
-            # Yield control
-            await asyncio.sleep(0.005)
+    async def start(self):
+        """Process the configured source. Kept for direct callers."""
+        self.prepare()
+        replay = isinstance(self.source, (str, os.PathLike)) and Path(self.source).is_file()
+        cap = await self.open_capture(self.source)
+        if cap is None:
+            self._status("unavailable")
+            return
+        await self.run_capture(cap, "replay" if replay else "camera",
+                               "unbound-replay" if replay else f"webcam:{self.source}")
 
-        # Cleanup
-        if self.cap:
-            self.cap.release()
+    async def run_capture(self, cap, source, camera_id, *, realtime=True, require_calibration=False):
+        """Process an open source. Capture time and inference completion use distinct clocks."""
+        self.cap = cap
+        self.running = True
+        self.mode = "video" if source == "replay" else "live"
+        self.frame_count = 0
+        self.total_frames = 0
+        session_id = uuid4().hex
+        previous_media_time = None
+        playback_started = time.monotonic()
+        fps_started, fps_frames = playback_started, 0
+        preview = VisionAggregator(*self.grid_size)
+        preview_size = None
+        previous_mapping = None
+        end_status = "ended"
+
+        try:
+            if source == "replay":
+                total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                if isfinite(total_frames) and total_frames > 0:
+                    self.total_frames = int(total_frames)
+            native_fps = cap.get(cv2.CAP_PROP_FPS)
+            if not 0 < native_fps < 1000:
+                native_fps = 30
+            self.workers["crowd"].reset_tracking()
+            self._status("connecting")
+            while not self._stop_requested.is_set():
+                ok, frame = await asyncio.to_thread(cap.read)
+                if self._stop_requested.is_set():
+                    break
+                if not ok:
+                    if source == "replay":
+                        break
+                    self._status("disconnected", session_id)
+                    cap.release()
+                    cap = None
+                    while cap is None and not self._stop_requested.is_set():
+                        await asyncio.sleep(LIVE_RETRY_SEC)
+                        if not self._stop_requested.is_set():
+                            cap = await self.open_capture(self.source)
+                    self.cap = cap
+                    if cap is not None:
+                        session_id = uuid4().hex
+                        self.workers["crowd"].reset_tracking()
+                    continue
+
+                if source == "replay":
+                    media_time = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                    if (not isfinite(media_time) or media_time < 0
+                            or (previous_media_time is not None and media_time <= previous_media_time)):
+                        media_time = 0 if previous_media_time is None else previous_media_time + 1 / native_fps
+                    if previous_media_time is None:
+                        playback_started -= media_time
+                    previous_media_time = media_time
+                    capture_monotonic = time.monotonic()
+                    # Keep the API's calibrated replay timeline meaningful to the engine.
+                    # Unbound scans remain as fast as inference allows.
+                    if realtime and self.calibration and self.calibration.camera_id == camera_id:
+                        capture_monotonic = playback_started + media_time
+                        delay = capture_monotonic - time.monotonic()
+                        if delay > 0:
+                            try:
+                                await asyncio.wait_for(self._stop_requested.wait(), timeout=delay)
+                            except TimeoutError:
+                                pass
+                    captured_at = media_time
+                else:
+                    captured_at = time.time()
+                    capture_monotonic = time.monotonic()
+                if self._stop_requested.is_set():
+                    break
+
+                height, width = frame.shape[:2]
+                size = (width, height)
+                calibration = self.matching_calibration(camera_id, size)
+                if require_calibration and calibration is None:
+                    raise ValueError(f"Capture {camera_id} at {size} has no matching calibration")
+                mapping = self._calibration_epoch, size
+                if previous_mapping is not None and previous_mapping != mapping:
+                    self._status("connecting", session_id)
+                    session_id = uuid4().hex
+                    self.workers["crowd"].reset_tracking()
+                previous_mapping = mapping
+
+                self.frame_count += 1
+                fps_frames += 1
+                loop = asyncio.get_running_loop()
+                results = await asyncio.gather(*(
+                    loop.run_in_executor(self.executor, worker.predict, frame)
+                    for worker in self.workers.values()
+                ))
+                if self._stop_requested.is_set():
+                    break
+                if mapping[0] != self._calibration_epoch:
+                    continue
+
+                if calibration is None and preview_size != size:
+                    preview.calibrate_from_corners(*size)
+                    preview_size = size
+                aggregator = calibration.aggregator if calibration else preview
+                # Only the person detector contributes. Its NMS and tracking
+                # resolve boxes, including distinct pedestrians that overlap.
+                agents = aggregator.aggregate(self.frame_count, results[0], deduplicate=False)
+                people = tuple(
+                    ObservationPerson(det["x"], det["y"], det["id"] if det["tracked"] else None, det["conf"])
+                    for det in agents
+                    if det["class_id"] == 0 and (not calibration or calibration.contains(det["x"], det["y"]))
+                )
+                now = time.monotonic()
+                observation = ObservationFrame(
+                    source=source, camera_id=camera_id, session_id=session_id, sequence=self.frame_count,
+                    captured_at=captured_at, received_at=now, capture_monotonic=capture_monotonic,
+                    people=people, calibration_revision=calibration.revision if calibration else None,
+                    coverage=calibration.coverage if calibration else None,
+                )
+                if self.on_observation is not None:
+                    self.on_observation(observation)
+                if now - fps_started >= 1:
+                    self.fps = round(fps_frames / (now - fps_started), 1)
+                    fps_started, fps_frames = now, 0
+                self._status("streaming")
+                if self.on_vision_update is not None:
+                    counts = {name: len(detections) for name, detections in zip(self.workers, results)}
+                    self.on_vision_update({
+                        "stream_status": "streaming", "mode": self.mode,
+                        "fps": self.fps, "latency_ms": round((now - capture_monotonic) * 1000, 1),
+                        "frame": self.frame_count, "total_frames": self.total_frames,
+                        "detections": counts, "total_detections": sum(counts.values()),
+                        "model_manager": model_manager.get_status(),
+                    })
+
+        except Exception:
+            end_status = "error"
+            logger.exception("Vision capture failed")
+        finally:
+            if cap is not None:
+                cap.release()
             self.cap = None
-        self.mode = "idle"
+            self.running = False
+            self.mode = "idle"
+            self._status("stopped" if self._stop_requested.is_set() else end_status, session_id)
 
-    async def scan_videos(self, paths: list):
-        """
-        Batch scan multiple video files sequentially.
-        `paths` can contain file paths and/or folder paths.
-        """
-        self._video_queue = []
-        for p in paths:
-            if os.path.isdir(p):
-                for f in sorted(os.listdir(p)):
-                    if f.lower().endswith(('.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm')):
-                        self._video_queue.append(os.path.join(p, f))
-            elif os.path.isfile(p):
-                self._video_queue.append(p)
+    @staticmethod
+    def video_paths(paths):
+        videos = []
+        for path in map(Path, paths):
+            if path.is_dir():
+                videos.extend(sorted(child for child in path.iterdir()
+                                     if child.is_file() and child.suffix.lower() in VIDEO_EXTENSIONS))
+            elif path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS:
+                videos.append(path)
+        return list(dict.fromkeys(videos))
 
-        logger.info(f"Batch scan: {len(self._video_queue)} videos queued.")
-        self.mode = "batch"
+    async def scan_videos(self, paths, camera_id=None):
+        for path in paths:
+            if self._stop_requested.is_set():
+                break
+            cap = await self.open_capture(str(path))
+            if cap is None:
+                self._status("unavailable")
+                continue
+            await self.run_capture(cap, "replay", camera_id or "unbound-replay")
 
-        for i, video_path in enumerate(self._video_queue):
-            logger.info(f"Processing video {i + 1}/{len(self._video_queue)}: {video_path}")
-            self.set_source(video_path)
-            await self.start()
-            # Small pause between videos
-            await asyncio.sleep(0.1)
-
-        self.mode = "idle"
-        logger.info("Batch scan complete.")
+    def prepare(self):
+        self._stop_requested = asyncio.Event()
 
     def stop(self):
-        """Stop the pipeline."""
-        self.running = False
-        if self.cap:
-            self.cap.release()
-            self.cap = None
-        self.mode = "idle"
-        logger.info("Vision Pipeline stopped.")
+        """Request shutdown; the capture task releases its device after the last read."""
+        self._stop_requested.set()

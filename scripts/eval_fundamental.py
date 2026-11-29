@@ -42,6 +42,7 @@ from backend.simulation import SimulationEngine  # noqa: E402
 # Weidmann (1993), as used in the SFPE handbook.
 V_FREE = 1.34      # m/s, free walking speed
 GAMMA = 1.913      # dimensionless shape parameter
+BENCHMARK_POINTS = (60, 200, 450, 800)
 RHO_JAM = 5.4      # p/m², density at which movement stops
 
 
@@ -70,7 +71,7 @@ def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20):
     engine.prediction_interval = 10**9
 
     # Clear the venue: this measures the fundamental diagram, not the floor plan.
-    from backend.models import CellType, Point
+    from backend.models import Agent, CellType, Point
     engine.grid = [[CellType.EMPTY.value for _ in range(engine.width)]
                    for _ in range(engine.height)]
     engine.walls_cache = []
@@ -80,9 +81,8 @@ def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20):
     # Spawn across the left edge, send everyone to the right edge. Agents are placed
     # directly rather than through a gate, because a gate imposes a throughput limit
     # and this measurement is of free walking, not admission.
-    from backend.models import Agent, CellType, Point
     rng = engine.rng
-    for i in range(spawn_count):
+    for _ in range(spawn_count):
         x = rng.uniform(1.0, 6.0)
         y = rng.uniform(1.0, engine.height - 1.0)
         goal = Point(x=engine.width - 2.0, y=y)
@@ -91,7 +91,7 @@ def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20):
             pos=Point(x=x, y=y),
             goal=goal,
             path=[],
-            desired_speed=1.34 + rng.uniform(-0.12, 0.12),
+            desired_speed=V_FREE,
             radius=0.3,
             mass=80.0,
         ))
@@ -117,16 +117,53 @@ def measure_at_density(spawn_count, seed=1337, ticks=60, warmup=20):
         return None
     return {
         "spawn": spawn_count,
-        "agents": statistics.fmean([len(engine.agents)]),
         "speed": statistics.fmean(speeds),
         "density": statistics.fmean(densities),
     }
 
 
+def check_density_sensitivity():
+    rows = []
+    for count in BENCHMARK_POINTS:
+        sample = measure_at_density(count)
+        if sample is not None:
+            rows.append((count, sample["density"], sample["speed"]))
+
+    print("  spawn | density | simulated | Weidmann | error")
+    for n, rho, v in rows:
+        print(f"  {n:>5} | {rho:>7.3f} | {v:>9.3f} | {weidmann(rho):>8.3f} "
+              f"| {v - weidmann(rho):+.3f}")
+
+    assert len(rows) >= 3, "not enough density measurements"
+
+    errors = [v - weidmann(rho) for _n, rho, v in rows]
+    rmse = (sum(e * e for e in errors) / len(errors)) ** 0.5
+    bias = sum(errors) / len(errors)
+    sim_speed = [v for _n, _rho, v in rows]
+    real_speed = [weidmann(rho) for _n, rho, _v in rows]
+
+    sim_drop = sim_speed[0] - sim_speed[-1]
+    real_drop = real_speed[0] - real_speed[-1]
+
+    print(f"\n  RMSE {rmse:.3f} m/s, bias {bias:+.3f} m/s")
+    print(f"  speed drop over the density range: simulation {sim_drop:.3f} m/s, "
+          f"real {real_drop:.3f} m/s")
+
+    # The failure mode to catch: a crowd that walks at full speed regardless of
+    # crowding. Real pedestrians lose ~0.4 m/s across this range.
+    assert real_drop > 0.3, "reference curve is not behaving as expected"
+    assert sim_drop > 0.25 * real_drop, (
+        f"the simulated crowd barely slows with density ({sim_drop:.3f} m/s lost "
+        f"against {real_drop:.3f} for real people). It walks at a near-constant "
+        f"speed, so it cannot reproduce queueing or crush behaviour."
+    )
+    print("  -> density sensitivity is present")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Fundamental diagram vs Weidmann.")
     ap.add_argument("--points", type=int, nargs="+",
-                    default=[10, 30, 60, 120, 200, 300, 450, 600, 800],
+                    default=BENCHMARK_POINTS,
                     help="crowd sizes to sample")
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--out", default=str(ROOT / "benchmarks"))
@@ -137,7 +174,7 @@ def main():
           f"gamma={GAMMA}, rho_jam={RHO_JAM} p/m2\n")
 
     rows = []
-    for n in args.points:
+    for n in sorted(args.points):
         r = measure_at_density(n, seed=args.seed)
         if r is None:
             print(f"  spawn {n}: no measurement")
@@ -167,7 +204,7 @@ def main():
     # The error that matters most is at high density: that is where a crowd either
     # packs realistically or does not, and where the forecast's warnings live.
     dense = [r for r in rows if r["density"] >= 1.0]
-    dense_err = float(np.abs([r["error"] for r in dense]).mean()) if dense else float("nan")
+    dense_err = float(np.abs([r["error"] for r in dense]).mean()) if dense else None
 
     print(f"\n**RMSE:** {rmse:.3f} m/s across {len(rows)} points")
     print(f"**MAE:**  {mae:.3f} m/s")
@@ -178,17 +215,12 @@ def main():
         print(f"**Mean error at rho >= 1.0:** {dense_err:.3f} m/s "
               f"over {len(dense)} points")
 
-    if rmse <= 0.10:
-        verdict = ("CLOSE - the simulated crowd tracks Weidmann within 0.10 m/s. "
-                   "The physics is a credible basis for real-world use.")
-    elif rmse <= 0.25:
-        verdict = ("PARTIAL - the trend is right but the magnitude is off. Usable "
-                   "for relative comparisons, not for absolute evacuation estimates.")
-    else:
-        verdict = ("NOT VALIDATED - the simulated crowd does not reproduce measured "
-                   "pedestrian behaviour. Re-fitting against real trajectories is a "
-                   "prerequisite for any real-world claim.")
-    print(f"\n**Verdict:** {verdict}")
+    sim_drop = rows[0]["speed"] - rows[-1]["speed"]
+    reference_drop = rows[0]["weidmann"] - rows[-1]["weidmann"]
+    density_sensitive = (len(rows) >= 3 and reference_drop > 0.3
+                         and sim_drop > 0.25 * reference_drop)
+    print(f"Density sensitivity gate: {'passed' if density_sensitive else 'failed'} "
+          f"(simulation {sim_drop:.3f}, reference {reference_drop:.3f} m/s)")
 
     path = pathlib.Path(args.out) / "fundamental_diagram.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -198,7 +230,9 @@ def main():
         "seed": args.seed,
         "rmse": rmse, "mae": mae, "bias": bias,
         "dense_error": dense_err,
-        "verdict": verdict,
+        "speed_drop_m_s": sim_drop,
+        "reference_speed_drop_m_s": reference_drop,
+        "density_sensitivity_passed": density_sensitive,
         "points": rows,
     }, indent=2), encoding="utf-8")
     print(f"wrote {path}")

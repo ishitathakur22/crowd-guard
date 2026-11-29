@@ -27,6 +27,7 @@ if _ROOT not in sys.path:
 import numpy as np  # noqa: E402
 
 from backend.autopilot import AUTO_MIN_P_EXCEED  # noqa: E402
+from backend.density import local_density  # noqa: E402
 from backend.models import CellType  # noqa: E402
 from backend.prediction import PILEUP_DENSITY  # noqa: E402
 from backend.simulation import SimulationEngine  # noqa: E402
@@ -145,11 +146,11 @@ def test_exceedance_cells_align_with_the_threshold():
 
     primary_peak = np.zeros((e.height, e.width))
     for _t, g in pe.last_forecast_grids:
-        np.maximum(primary_peak, g, out=primary_peak)
+        np.maximum(primary_peak, local_density(g), out=primary_peak)
 
     ys, xs = np.nonzero(certain)
     crossed = sum(1 for y, x in zip(ys, xs) if primary_peak[y, x] >= PILEUP_DENSITY)
-    assert crossed >= len(ys) * 0.5, (
+    assert crossed == len(ys), (
         f"only {crossed}/{len(ys)} certain cells crossed the threshold"
     )
 
@@ -233,14 +234,16 @@ def test_uncertainty_summary_when_unavailable():
 
 def test_warnings_carry_a_probability():
     """Every early warning must expose p_exceed for the dashboard and the autopilot."""
-    e = shared_forecast(k=3)
+    e = SimulationEngine(seed=1)
     pe = e.prediction_engine
-    raw = e.density_analyzer.compute_raw_density(e.agents)
-    warnings = e._enrich_warnings(pe.early_warnings(raw, e.sim_time))
-    assert warnings, "no warnings produced for a congested venue"
-    for w in warnings:
-        assert "p_exceed" in w, f"warning missing p_exceed: {w}"
-        assert 0.0 <= w["p_exceed"] <= 1.0
+    raw = np.zeros((e.height, e.width))
+    congested = raw.copy()
+    congested[4:7, 4:7] = 3.0
+    pe.exceedance = np.full(raw.shape, 2 / 3)
+    pe._build_eta_maps([(60, congested)], e.sim_time)
+    warning, = e._enrich_warnings(pe.early_warnings(raw, e.sim_time))
+    assert (warning["cell_x"], warning["cell_y"]) == (5, 5)
+    assert warning["p_exceed"] == 0.667
 
 
 def test_divert_is_scaled_by_probability():
@@ -248,20 +251,16 @@ def test_divert_is_scaled_by_probability():
     A less likely breach must recommend a smaller divert. The previous formula came
     from one deterministic sample and treated every warning as equally certain.
     """
-    e = shared_forecast(k=3)
+    e = SimulationEngine(seed=1)
     pe = e.prediction_engine
-    raw = e.density_analyzer.compute_raw_density(e.agents)
-    warnings = e._enrich_warnings(pe.early_warnings(raw, e.sim_time))
-    assert warnings, "no warnings produced"
-    for w in warnings:
-        unweighted = int((w["peak_density"] - 1.08) / w["peak_density"] * 100 + 0.5) \
-            if w["peak_density"] > 1.08 else 0
-        unweighted = max(0, min(95, unweighted))
-        if w["p_exceed"] < 1.0:
-            assert w["divert_pct"] <= unweighted, (
-                f"divert {w['divert_pct']}% exceeds the unweighted {unweighted}% "
-                f"despite p_exceed {w['p_exceed']}"
-            )
+    raw = np.zeros((e.height, e.width))
+    congested = raw.copy()
+    congested[4:7, 4:7] = 3.0
+    pe._build_eta_maps([(60, congested)], e.sim_time)
+    unweighted, = e._enrich_warnings(pe.early_warnings(raw, e.sim_time))
+    pe.exceedance = np.full(raw.shape, 0.5)
+    weighted, = e._enrich_warnings(pe.early_warnings(raw, e.sim_time))
+    assert weighted["divert_pct"] == round(unweighted["divert_pct"] * 0.5)
 
 
 def test_autopilot_requires_exceedance_evidence():

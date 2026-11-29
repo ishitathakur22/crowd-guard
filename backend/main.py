@@ -1,14 +1,20 @@
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse, RedirectResponse
+from pydantic import BaseModel, Field, FiniteFloat
 from typing import List, Optional
 import asyncio
+from contextlib import asynccontextmanager
+import hmac
+from ipaddress import ip_address
 import time
 import os
 import json
 import logging
+from pathlib import Path
+from urllib.parse import urlsplit
+from .observations import ObservationFrame, ObservationPerson
 
 logger = logging.getLogger("CFO")
 from .simulation import SimulationEngine, TICK_DURATION_SEC
@@ -16,20 +22,43 @@ from .simulation import SimulationEngine, TICK_DURATION_SEC
 # Smallest gap between ticks, so a high speed multiplier cannot spin the loop
 # with no opportunity to serve websockets.
 MIN_TICK_PERIOD_SEC = 0.002
+CAPTURE_STOP_TIMEOUT_SEC = 3.0
 
 ENABLE_VISION_ENV = os.environ.get("ENABLE_VISION", "1").strip().lower()
 ENABLE_VISION = ENABLE_VISION_ENV not in ("0", "false", "no")
+PILOT_MODE = (
+    os.environ.get("CROWDGUARD_PILOT", "").strip().lower() in ("1", "true", "yes")
+    or bool(os.environ.get("CROWD_VENUE_LAYOUT"))
+)
+VISION_TOKEN = os.environ.get("CROWDGUARD_VISION_TOKEN")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    tasks = [asyncio.create_task(simulation_loop()), asyncio.create_task(broadcast_state())]
+    if vision_pipeline is not None:
+        tasks.append(asyncio.create_task(broadcast_vision_state()))
+    try:
+        yield
+    finally:
+        sim_engine.running = False
+        for task in tasks:
+            task.cancel()
+        async with vision_lock:
+            await _stop_capture()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 app = FastAPI(
     title="Crowd Guard",
     description="Real-time crowd simulation, bottleneck forecasting, and automated rerouting engine.",
     version="2.0.0",
+    lifespan=lifespan,
 )
 
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[] if PILOT_MODE else ["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -42,17 +71,44 @@ if not os.path.exists(frontend_dir):
 
 app.mount("/static", StaticFiles(directory=frontend_dir, html=True), name="static")
 
-sim_engine = SimulationEngine()
+def _build_engine():
+    from .ingress import MeasuredGateArrivals
+    from .physics_parameters import SFMParameters
+    from .venue import VenueLayout
+
+    layout_path = os.environ.get("CROWD_VENUE_LAYOUT")
+    arrivals_path = os.environ.get("CROWD_GATE_ARRIVALS")
+    profile_path = os.environ.get("CROWD_SFM_PROFILE")
+    physics = {}
+    if profile_path:
+        fit = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+        physics["sfm_parameters"] = SFMParameters(**fit["parameters"])
+    return SimulationEngine(
+        venue=VenueLayout.load(layout_path) if layout_path else None,
+        measured_arrivals=MeasuredGateArrivals.load(arrivals_path) if arrivals_path else None,
+        shadow_mode=PILOT_MODE,
+        **physics,
+    )
+
+
+sim_engine = _build_engine()
 
 # Initialize Vision Pipeline conditionally
 vision_pipeline = None
 latest_vision_update = {}
+vision_lock = asyncio.Lock()
+vision_task = None
 
 if ENABLE_VISION:
     try:
         from .vision.pipeline import VisionPipeline
-        vision_pipeline = VisionPipeline(grid_width=sim_engine.width, grid_height=sim_engine.height)
-        vision_pipeline.on_agents_detected = sim_engine.ingest_real_data
+        vision_pipeline = VisionPipeline(
+            grid_width=sim_engine.width,
+            grid_height=sim_engine.height,
+            calibration_path=os.environ.get("CROWDGUARD_CALIBRATION_PATH"),
+        )
+        vision_pipeline.on_observation = sim_engine.ingest_observation
+        vision_pipeline.on_observation_lost = sim_engine.clear_observation
 
         def _handle_vision_update(data: dict):
             global latest_vision_update
@@ -68,13 +124,62 @@ else:
 
 DISABLED_VISION_MSG = {"status": "disabled", "message": "Vision pipeline disabled in this deployment"}
 
+
+def _vision_authorized(authorization):
+    if not VISION_TOKEN or not authorization:
+        return False
+    return hmac.compare_digest(
+        authorization.encode("utf-8"), f"Bearer {VISION_TOKEN}".encode("utf-8")
+    )
+
+
+def _local_origin_allowed(connection):
+    if connection.client is None:
+        return False
+    try:
+        local = ip_address(connection.client.host).is_loopback
+    except ValueError:
+        return False
+    origin = connection.headers.get("origin")
+    if not origin:
+        return local
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    return local and parsed.scheme in ("http", "https") and parsed.netloc == connection.headers.get("host")
+
+
+@app.middleware("http")
+async def restrict_pilot_access(request: Request, call_next):
+    path = request.url.path
+    # External publishers authenticate at their ingest endpoints. Operator and
+    # file controls, as well as observation dashboards, use local access.
+    is_publisher = (
+        path == "/ingest/vision" and request.method == "POST"
+    ) or (path.startswith("/ingest/vision/") and request.method == "DELETE")
+    if (
+        _edge_access_required() and path != "/health" and not is_publisher
+        and not _local_origin_allowed(request)
+    ):
+        return JSONResponse({"detail": "Edge dashboard requires a local, same-origin connection"}, status_code=403)
+    return await call_next(request)
+
+
+def _edge_access_required():
+    return PILOT_MODE or vision_pipeline is not None or sim_engine.shadow_mode
+
+
 @app.get("/")
 async def root():
     return RedirectResponse(url="/static/index.html")
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "vision": vision_pipeline.stream_status if vision_pipeline else "disabled",
+    }
 
 @app.get("/api/config")
 async def get_config():
@@ -83,10 +188,6 @@ async def get_config():
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # SIMULATION LOOP
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-@app.on_event("startup")
-async def startup_event():
-    asyncio.create_task(simulation_loop())
 
 async def simulation_loop():
     """
@@ -109,7 +210,7 @@ async def simulation_loop():
     next_deadline = time.monotonic()
 
     while sim_engine.running:
-        speed = sim_engine.sim_speed          # read once — it can change mid-tick
+        speed = 1.0 if sim_engine.shadow_mode else sim_engine.sim_speed
         if speed <= 0:
             await asyncio.sleep(0.5)
             next_deadline = time.monotonic()  # resuming must not replay the pause
@@ -147,7 +248,7 @@ class ConnectionManager:
         # Seed the venue with an initial crowd so it isn't empty on first
         # paint — the arrival curve alone takes a minute or two to build
         # this up naturally.
-        if not sim_engine.agents:
+        if not sim_engine.agents and not sim_engine.shadow_mode:
             sim_engine.spawn_agents(220)
 
         # Send initial grid config + venue metadata
@@ -194,8 +295,15 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
+
+def _gate_status(applied):
+    return "shadow" if sim_engine.shadow_mode else ("applied" if applied else "error")
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    if _edge_access_required() and not _local_origin_allowed(websocket):
+        await websocket.close(code=1008)
+        return
     await manager.connect(websocket)
     try:
         while True:
@@ -204,11 +312,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 command = json.loads(data)
                 action = command.get("action")
                 
-                if action == "spawn":
+                if action == "spawn" and not sim_engine.shadow_mode:
                     count = command.get("count", 10)
                     sim_engine.spawn_agents(count)
                     
-                elif action == "clear":
+                elif action == "clear" and not sim_engine.shadow_mode:
                     sim_engine.agents.clear()
                     sim_engine.suggested_routes.clear()
                     
@@ -216,15 +324,24 @@ async def websocket_endpoint(websocket: WebSocket):
                     gate_id = command.get("gate_id")
                     gate_action = command.get("gate_action", "OPEN_FULL")
                     rate = command.get("rate", 3.5)
-                    if gate_id:
-                        sim_engine.actuate_gate(gate_id, gate_action, rate)
+                    applied = bool(gate_id) and sim_engine.actuate_gate(gate_id, gate_action, rate)
+                    await websocket.send_json({
+                        "type": "gate_command_result", "action": action,
+                        "request_id": command.get("request_id"),
+                        "status": _gate_status(applied), "gate_id": gate_id,
+                    })
 
                 elif action == "divert_gate":
-                    sim_engine.divert_gate(
-                        command.get("origin_gate_id"),
-                        command.get("target_gate_id"),
-                        command.get("pct", 0),
-                    )
+                    origin = command.get("origin_gate_id")
+                    target = command.get("target_gate_id")
+                    pct = command.get("pct", 0)
+                    applied = sim_engine.divert_gate(origin, target, pct)
+                    await websocket.send_json({
+                        "type": "gate_command_result", "action": action,
+                        "request_id": command.get("request_id"),
+                        "status": _gate_status(applied), "origin_gate_id": origin,
+                        "target_gate_id": target, "pct": pct,
+                    })
                         
             except json.JSONDecodeError:
                 pass
@@ -234,15 +351,14 @@ async def websocket_endpoint(websocket: WebSocket):
 async def broadcast_state():
     while True:
         if manager.active_connections:
-            state = sim_engine.get_state()
-            heatmap_data = sim_engine.get_heatmap_data()
+            state, heatmap_data = sim_engine.get_snapshot_pair()
             
             await manager.broadcast({
                 "type": "state_update",
                 "state": state,
                 "heatmap": heatmap_data,
             })
-        speed = sim_engine.sim_speed
+        speed = 1.0 if sim_engine.shadow_mode else sim_engine.sim_speed
         sleep_time = max(0.1, 0.5 / max(speed, 0.1)) if speed > 0 else 0.5
         await asyncio.sleep(sleep_time)
 
@@ -258,73 +374,153 @@ async def broadcast_vision_state():
             })
         await asyncio.sleep(0.5)
 
-@app.on_event("startup")
-async def start_broadcaster():
-    asyncio.create_task(broadcast_state())
-    if ENABLE_VISION and vision_pipeline is not None:
-        asyncio.create_task(broadcast_vision_state())
-
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # REST API ENDPOINTS
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 class VisionBoundingBox(BaseModel):
-    track_id: int
-    x: float
-    y: float
-    confidence: float
+    track_id: int | str | None = None
+    x: FiniteFloat
+    y: FiniteFloat
+    confidence: FiniteFloat = Field(ge=0, le=1)
 
 class VisionIngestionPayload(BaseModel):
-    camera_id: str
-    timestamp: float
-    detections: List[VisionBoundingBox]
+    camera_id: str = Field(min_length=1, max_length=200)
+    session_id: str = Field(min_length=1, max_length=200)
+    sequence: int = Field(ge=0)
+    timestamp: FiniteFloat
+    frame_size: tuple[int, int]
+    calibration_revision: str
+    detections: List[VisionBoundingBox] = Field(max_length=10000)
 
 @app.post("/ingest/vision")
-async def ingest_vision_data(payload: VisionIngestionPayload):
+async def ingest_vision_data(payload: VisionIngestionPayload, authorization: str | None = Header(None)):
+    """Accept calibrated pedestrian foot positions in local grid coordinates."""
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
-    return {"status": "success", "processed": len(payload.detections)}
+    if not VISION_TOKEN:
+        raise HTTPException(status_code=503, detail="External observation ingest is disabled")
+    if not _vision_authorized(authorization):
+        raise HTTPException(status_code=401, detail="Valid bearer token required")
+
+    async with vision_lock:
+        if vision_task is not None and not vision_task.done():
+            raise HTTPException(status_code=409, detail="Stop local capture before posting observations")
+        calibration = vision_pipeline.matching_calibration(payload.camera_id, payload.frame_size)
+        if calibration is None or calibration.revision != payload.calibration_revision:
+            raise HTTPException(status_code=409, detail="Camera, resolution and calibration revision must match")
+        if any(not calibration.contains(det.x, det.y) for det in payload.detections):
+            raise HTTPException(status_code=422, detail="Detection lies outside calibrated coverage")
+        received = time.monotonic()
+        age = time.time() - payload.timestamp
+        if not -0.5 <= age <= 10:
+            raise HTTPException(status_code=422, detail="Timestamp must be a recent capture in Unix seconds")
+        frame = ObservationFrame(
+            source="camera", camera_id=payload.camera_id, session_id=f"http:{payload.session_id}",
+            sequence=payload.sequence, captured_at=payload.timestamp, received_at=received,
+            capture_monotonic=received - max(age, 0),
+            people=tuple(ObservationPerson(det.x, det.y, det.track_id, det.confidence)
+                         for det in payload.detections),
+            calibration_revision=calibration.revision, coverage=calibration.coverage,
+        )
+        if not sim_engine.ingest_observation(frame):
+            raise HTTPException(status_code=409, detail="Frame was rejected as invalid or out of order")
+    return {"status": "success", "processed": len(frame.people)}
+
+
+@app.delete("/ingest/vision/{session_id}")
+async def disconnect_external_vision(session_id: str, authorization: str | None = Header(None)):
+    if not _vision_authorized(authorization):
+        raise HTTPException(status_code=401, detail="Valid bearer token required")
+    sim_engine.clear_observation(f"http:{session_id}")
+    return {"status": "stopped"}
+
+
+class CameraStartRequest(BaseModel):
+    camera_id: str = Field(default="webcam:0", min_length=1, max_length=200)
+
+
+async def _stop_capture():
+    global vision_task, latest_vision_update
+    if vision_pipeline is None:
+        return True
+    vision_pipeline.stop()
+    sim_engine.clear_observation()
+    if vision_task is not None:
+        done, _ = await asyncio.wait({vision_task}, timeout=CAPTURE_STOP_TIMEOUT_SEC)
+        if not done:
+            vision_pipeline.stream_status = "stopping"
+            latest_vision_update = {"stream_status": "stopping", "fps": 0}
+            return False
+        await asyncio.gather(*done, return_exceptions=True)
+        vision_task = None
+    latest_vision_update = {"stream_status": "stopped", "fps": 0}
+    return True
+
 
 @app.post("/api/vision/start")
-async def start_vision_pipeline():
+async def start_vision_pipeline(request: CameraStartRequest | None = None):
     """Start the real-time AI vision pipeline (webcam)."""
+    global vision_task
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
-    if not vision_pipeline.running:
+    async with vision_lock:
+        if vision_task is not None and not vision_task.done():
+            return {"status": "already_running", "mode": vision_pipeline.mode}
         vision_pipeline.set_source(0)
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(None, vision_pipeline.initialize)
+        result = await asyncio.to_thread(vision_pipeline.initialize)
         if not result["loaded"]:
-            return {"status": "error", "detail": "No vision models could be loaded", **result}
-        asyncio.create_task(vision_pipeline.start())
+            return {"status": "error", "detail": "Person detector could not be loaded", **result}
+        cap = await vision_pipeline.open_capture(0)
+        if cap is None:
+            return {"status": "error", "detail": "Camera could not be opened", **result}
+        sim_engine.clear_observation()
+        vision_pipeline.prepare()
+        camera_id = request.camera_id if request else "webcam:0"
+        vision_task = asyncio.create_task(vision_pipeline.run_capture(cap, "camera", camera_id))
         return {"status": "started", "mode": "live", **result}
-    return {"status": "already_running", "mode": "live"}
 
 @app.post("/api/vision/stop")
 async def stop_vision_pipeline():
     """Stop the real-time AI vision pipeline."""
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
-    vision_pipeline.stop()
+    async with vision_lock:
+        if not await _stop_capture():
+            return {"status": "error", "detail": "Capture is still stopping"}
     return {"status": "stopped"}
 
 class VideoScanRequest(BaseModel):
     paths: List[str]  # List of file paths and/or folder paths
+    camera_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 @app.post("/api/vision/scan-video")
 async def scan_video(request: VideoScanRequest):
+    global vision_task
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
-    if vision_pipeline.running:
-        vision_pipeline.stop()
-    loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, vision_pipeline.initialize)
-    asyncio.create_task(vision_pipeline.scan_videos(request.paths))
-    return {"status": "scanning", "paths": request.paths}
+    paths = await asyncio.to_thread(vision_pipeline.video_paths, request.paths)
+    if not paths:
+        return {"status": "error", "detail": "No supported video files found"}
+    async with vision_lock:
+        if not await _stop_capture():
+            return {"status": "error", "detail": "Capture is still stopping"}
+        result = await asyncio.to_thread(vision_pipeline.initialize)
+        if not result["loaded"]:
+            return {"status": "error", "detail": "Person detector could not be loaded", **result}
+        sim_engine.clear_observation()
+        vision_pipeline.prepare()
+        vision_task = asyncio.create_task(vision_pipeline.scan_videos(paths, request.camera_id))
+    return {"status": "scanning", "mode": "video", "paths": [str(path) for path in paths]}
 
 class CalibrationRequest(BaseModel):
-    reference_points_img: List[List[float]]
-    reference_points_grid: List[List[float]]
+    reference_points_img: List[tuple[FiniteFloat, FiniteFloat]]
+    reference_points_grid: List[tuple[FiniteFloat, FiniteFloat]]
+    camera_id: str | None = Field(default=None, min_length=1, max_length=200)
+    frame_size: tuple[int, int] | None = None
+    coverage_polygon_grid: List[tuple[FiniteFloat, FiniteFloat]] | None = None
+    check_points_img: List[tuple[FiniteFloat, FiniteFloat]] | None = None
+    check_points_grid: List[tuple[FiniteFloat, FiniteFloat]] | None = None
 
 
 @app.get("/api/vision/calibration")
@@ -350,11 +546,11 @@ async def set_calibration(request: CalibrationRequest):
     if len(request.reference_points_img) < 4:
         return {"status": "error", "detail": "four point pairs are required"}
 
-    ok = vision_pipeline.save_calibration(
-        request.reference_points_img, request.reference_points_grid
-    )
-    if not ok:
-        return {"status": "error", "detail": "homography could not be solved from those points"}
+    async with vision_lock:
+        ok = vision_pipeline.save_calibration(**request.model_dump())
+        if not ok:
+            return {"status": "error", "detail": "Invalid or unwritable calibration and coverage"}
+        sim_engine.clear_observation()
     return {"status": "calibrated", **vision_pipeline.calibration_status()}
 
 
@@ -371,6 +567,7 @@ async def vision_status():
     return {
         "running": vision_pipeline.running,
         "mode": vision_pipeline.mode,
+        "stream_status": vision_pipeline.stream_status,
         "fps": vision_pipeline.fps,
         "frame": vision_pipeline.frame_count,
         "total_frames": vision_pipeline.total_frames,
@@ -407,7 +604,7 @@ async def pick_files():
 
     t = threading.Thread(target=_pick)
     t.start()
-    t.join(timeout=120)
+    await asyncio.to_thread(t.join, 120)
     return result
 
 @app.get("/api/vision/pick-folder")
@@ -433,7 +630,7 @@ async def pick_folder():
 
     t = threading.Thread(target=_pick)
     t.start()
-    t.join(timeout=120)
+    await asyncio.to_thread(t.join, 120)
     return result
 
 class SpawnRequest(BaseModel):
@@ -441,16 +638,21 @@ class SpawnRequest(BaseModel):
 
 @app.post("/simulation/spawn")
 async def spawn_agents_endpoint(request: SpawnRequest):
+    if sim_engine.shadow_mode:
+        raise HTTPException(status_code=409, detail="Simulation controls are disabled in shadow mode")
     spawned = sim_engine.spawn_agents(request.count)
     return {"status": "success", "spawned": spawned, "total_agents": len(sim_engine.agents)}
 
 @app.post("/simulation/clear")
 async def clear_agents():
+    if sim_engine.shadow_mode:
+        raise HTTPException(status_code=409, detail="Simulation controls are disabled in shadow mode")
     sim_engine.agents.clear()
     sim_engine.suggested_routes.clear()
     return {"status": "success", "total_agents": 0}
 
 @app.get("/simulation/state")
+@app.get("/api/state")
 async def get_state_endpoint():
     return sim_engine.get_state()
 
@@ -460,7 +662,13 @@ async def get_heatmap_endpoint():
 
 @app.get("/simulation/predictions")
 async def get_predictions_endpoint():
-    return {"predictions": sim_engine.predictions}
+    state = sim_engine.get_state()
+    return {
+        "predictions": state.get("predictions", []),
+        "observation": state.get("observation"),
+        "forecast_source": state.get("forecast_source"),
+        "forecast_observation": state.get("forecast_observation"),
+    }
 
 class GateControlRequest(BaseModel):
     gate_id: str
@@ -469,8 +677,9 @@ class GateControlRequest(BaseModel):
 
 @app.post("/gates/control")
 async def control_gate(request: GateControlRequest):
-    sim_engine.actuate_gate(request.gate_id, request.action, request.rate)
-    return {"status": "success", "gate_id": request.gate_id, "action": request.action}
+    applied = sim_engine.actuate_gate(request.gate_id, request.action, request.rate)
+    return {"status": "success" if applied else _gate_status(applied),
+            "gate_id": request.gate_id, "action": request.action}
 
 class ResolveAlertRequest(BaseModel):
     alert_id: str
@@ -499,10 +708,25 @@ class IngressConfigRequest(BaseModel):
 async def get_ingress():
     """Current arrival model configuration + live admission rate."""
     model = sim_engine.arrival_model
+    measured = sim_engine.measured_arrivals
+    if measured is not None:
+        rates = measured.expected_by_gate(sim_engine.sim_time, 1.0)
+        current_rate = sum(rates.values()) if sim_engine.auto_ingress else 0.0
+        return {
+            "enabled": sim_engine.auto_ingress,
+            "config": measured.describe(),
+            "current_rate_per_sec": round(current_rate, 3),
+            "current_rate_per_hour": round(current_rate * 3600, 1),
+            "measured_by_gate": rates,
+            "curve": [],
+        }
+    if sim_engine.shadow_mode:
+        return {"enabled": False, "config": {"profile_type": "unavailable"},
+                "current_rate_per_sec": 0, "current_rate_per_hour": 0, "curve": []}
     hour = model.hour_at(sim_engine.sim_time)
     return {
         "enabled": sim_engine.auto_ingress,
-        "config": model.describe(),
+        "config": {"profile_type": "simulation_demo", **model.describe()},
         "clock_hour": round(hour, 2),
         "current_rate_per_sec": round(model.rate_at(sim_engine.sim_time), 3),
         "current_rate_per_hour": round(model.rate_at(sim_engine.sim_time) * 3600, 1),
@@ -514,6 +738,8 @@ async def set_ingress(request: IngressConfigRequest):
     """Reconfigure the arrival model. Rebuilds it when the profile changes."""
     from .ingress import ArrivalModel
 
+    if sim_engine.shadow_mode or sim_engine.measured_arrivals is not None:
+        raise HTTPException(status_code=409, detail="Demo ingress settings are unavailable in this mode")
     if request.enabled is not None:
         sim_engine.auto_ingress = request.enabled
 
@@ -560,6 +786,8 @@ async def get_autopilot(limit: int = 100):
 async def set_autopilot(request: AutopilotConfigRequest):
     """Turn Autopilot on/off and set how long it waits for an operator before acting."""
     ap = sim_engine.autopilot
+    if sim_engine.shadow_mode:
+        return {"status": "shadow", **ap.status(), "log": ap.recent(100)}
     ap.set_config(enabled=request.enabled, wait_sec=request.wait_sec, sim_time=sim_engine.sim_time)
     return {**ap.status(), "log": ap.recent(100)}
 
@@ -576,6 +804,8 @@ class SpeedControlRequest(BaseModel):
 @app.post("/simulation/speed")
 async def set_speed(request: SpeedControlRequest):
     """Set simulation speed multiplier."""
+    if sim_engine.shadow_mode:
+        return {"status": "shadow", "speed": 1.0}
     sim_engine.set_sim_speed(request.speed)
     return {"status": "success", "speed": sim_engine.sim_speed}
 

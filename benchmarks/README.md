@@ -1,9 +1,8 @@
 # Measurement baselines
 
-Generated artefacts live here and are gitignored. This file records what the
-harness measures, how to regenerate it, and what the numbers were at each stage of
-the optimisation work — including the changes that made things worse and were
-reverted.
+This directory contains archived reports and recordings. New generated reports
+are ignored by Git unless added explicitly. The measurements below record each
+stage of the optimisation work.
 
 Everything is seeded (`CROWD_SEED`, default `1337`), so a row is reproducible on any
 machine, and a change in a number means a change in the code rather than a different
@@ -26,10 +25,9 @@ python -m venv .venv
 .venv\Scripts\python.exe scripts\eval_forecast.py
 .venv\Scripts\python.exe scripts\eval_forecast.py --model particles --label part
 
-:: diagnosis, when numbers look wrong
-.venv\Scripts\python.exe scripts\measure_speed.py
-.venv\Scripts\python.exe scripts\tune_sfm.py
-.venv\Scripts\python.exe scripts\fit_forecast.py --param congestion
+:: speed-density comparison and simulation checks
+.venv\Scripts\python.exe scripts\eval_fundamental.py
+.venv\Scripts\python.exe scripts\checks.py speed
 ```
 
 A tick represents 0.5 simulated seconds, so holding 1x speed means finishing a tick
@@ -38,6 +36,48 @@ tick.
 
 Run the recorder in the background and never alongside `bench.py`, or the latency
 numbers will include contention.
+
+---
+
+## Corrected replay baseline
+
+The current scorer uses the saved post-tick time at each cut. For archived
+recordings it reconstructs that time from the sample index, so the three cuts
+are 60.5, 120.5 and 180.5 seconds. It also restores the hotspot's one-cell
+passage, which the earlier evaluator rebuilt as a four-cell passage.
+Forecast scores cover walkable cells. Breaches use the same radius-one local mean
+and 2.17 people/m² threshold as the forecasting engine, on matching future
+snapshots.
+
+| Archived simulation replay | Continuum MAE | Persistence MAE | Continuum busy-cell MAE | Persistence busy-cell MAE | Matched new breach cells | Missed new breach cells |
+|---|---:|---:|---:|---:|---:|---:|
+| Default, 15 minutes | 0.065 | 0.095 | 0.970 | 0.762 | 0 | 0 |
+| Hotspot, 10 minutes | 0.671 | 0.519 | 1.496 | 0.963 | 0 | 271 |
+
+The archived hotspot report listed overall MAE of 0.653 and busy-cell MAE
+of 1.526. Geometry, the forecast implementation and the scoring method changed
+since that report. For the corrected hotspot replay, four ensemble replicates
+assigned zero exceedance across 3,441 walkable cell-cut pairs. The observed
+breach rate was 8.08%, the Brier score and calibration error were both 0.0808,
+and Brier skill against the observed base rate was −0.0879. The constant
+ensemble score gives no information about where breaches occurred.
+
+Reproduce the corrected scores without overwriting the archived reports.
+
+```cmd
+python scripts/eval_forecast.py --scenario default --label default_corrected
+python scripts/eval_forecast.py --scenario hotspot --label hotspot_corrected
+python scripts/eval_reliability.py --scenario hotspot --replicates 4 --label corrected
+```
+
+New v2 recordings save the grid, gates, exits, forecast settings and the
+timestamps that were actually sampled. Add `--tracks` to either recorder to
+include stable pedestrian IDs, positions, radii and confirmed simulated exits.
+The forecast report uses those tracks for reference nearest-neighbour distances,
+overlap rates and cumulative exit counts. The trajectory fitting harness
+reports person-level displacement errors where both predictions and reference
+positions have stable IDs. Venue replay against independent annotations uses
+`scripts/eval_venue.py`.
 
 ---
 

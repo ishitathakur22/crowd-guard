@@ -15,6 +15,7 @@ import numpy as np
 from typing import List, Tuple, Dict
 
 from .models import Agent, Point, AGENT_PROFILES
+from .physics_parameters import DEFAULT_SFM, INTERACTION_CUTOFF, SFMParameters
 from .rng import Rng
 
 
@@ -52,15 +53,16 @@ class SpatialHash:
 class SocialForceModel:
     """Scalar reference implementation of the Social Force Model."""
 
-    def __init__(self, dt: float = 0.1, tau: float = 0.5,
-                 grid_width: int = 40, grid_height: int = 30, rng: Rng = None):
+    def __init__(self, dt: float = 0.1, tau: float | None = None,
+                 grid_width: int = 40, grid_height: int = 30, rng: Rng = None,
+                 *, parameters: SFMParameters = DEFAULT_SFM):
         self.rng = rng or Rng()
         self.dt = dt
-        self.tau = tau
-        self.A = 800.0
-        self.B = 0.10
-        self.k = 5000.0
-        self.kappa = 10000.0
+        self.tau = parameters.tau if tau is None else tau
+        self.A = parameters.A
+        self.B = parameters.B
+        self.k = parameters.k
+        self.kappa = parameters.kappa
 
         self.grid_width = grid_width
         self.grid_height = grid_height
@@ -120,6 +122,8 @@ class SocialForceModel:
                 r_ij = agents[i].radius + agents[j].radius
                 d_ij = positions[i] - positions[j]
                 d = np.linalg.norm(d_ij)
+                if d >= INTERACTION_CUTOFF:
+                    continue
 
                 if d < 0.05:
                     # Separation angle derived from the pair indices, not the RNG,
@@ -166,7 +170,7 @@ class SocialForceModel:
                         forces[i] += np.array([np.cos(angle), np.sin(angle)]) * 200.0
                         continue
 
-                    if d < 3.0:
+                    if d < INTERACTION_CUTOFF:
                         n_ij = d_ij / d
                         f_repulsion = (self.A * 1.2) * np.exp((r_ij - d) / self.B) * n_ij
 

@@ -1,10 +1,8 @@
 """
-Score the forecast against recorded ground truth.
+Score the forecast against a recorded simulation.
 
-This is the oracle. For every cut point in a recorded trajectory it rebuilds the
-exact crowd state at that moment, runs the forecast, and compares each predicted
-density grid against the grid the live simulation actually produced at the same
-offset.
+At each cut, restore the recorded scene and crowd, run a fresh forecast, and
+compare predicted density with the simulated reference at matching timestamps.
 
 Two things are scored, and the second is the one that matters:
 
@@ -43,89 +41,41 @@ if str(ROOT) not in sys.path:
 
 import numpy as np  # noqa: E402
 
-from backend.models import Agent, Point  # noqa: E402
+from backend.density import local_density  # noqa: E402
+from backend.metrics import exit_time_curve, nearest_neighbor_distances, overlap_rate  # noqa: E402
+from backend.models import CellType  # noqa: E402
 from backend.prediction import PILEUP_DENSITY  # noqa: E402
-from backend.simulation import SimulationEngine  # noqa: E402
+from scripts.replay import (  # noqa: E402
+    build_engine, geometry_source, recorded_cuts, restore_cut, sample_times, tick_at,
+)
 
 
-def build_engine(meta):
-    """Rebuild an engine configured exactly as the recorder's was."""
-    engine = SimulationEngine(seed=meta["seed"])
-    engine.prediction_interval = 10**9
-
-    arrival = meta["arrival_model"]
-    engine.arrival_model.attendance = arrival["attendance"]
-    engine.arrival_model.scale = arrival["scale"]
-    engine.arrival_model.start_hour = arrival["start_hour"]
-    engine.arrival_model.weekend = arrival["weekend"]
-
-    pred = meta["prediction"]
-    pe = engine.prediction_engine
-    pe.horizon_minutes = meta["horizon_minutes"]
-    pe.snapshot_interval_sec = pred["snapshot_interval_sec"]
-    pe.sim_dt = pred["sim_dt"]
-    pe.max_snapshots = pred["max_snapshots"]
-    pe.jam_density = pred["jam_density"]
-    return engine
-
-
-def agents_from_cut(npz, tick):
-    """Reconstruct the crowd at a cut point from the recorded struct-of-arrays."""
-    pos = npz[f"cut_{tick}_pos"]
-    vel = npz[f"cut_{tick}_vel"]
-    goal = npz[f"cut_{tick}_goal"]
-    speed = npz[f"cut_{tick}_speed"]
-    radius = npz[f"cut_{tick}_radius"]
-    path_xy = npz[f"cut_{tick}_path_xy"]
-    path_len = npz[f"cut_{tick}_path_len"]
-
-    agents = []
-    for i in range(pos.shape[0]):
-        length = int(path_len[i])
-        path = [Point(x=float(path_xy[i, j, 0]), y=float(path_xy[i, j, 1]))
-                for j in range(length)]
-        agents.append(
-            Agent(
-                id=i,
-                pos=Point(x=float(pos[i, 0]), y=float(pos[i, 1])),
-                vel=Point(x=float(vel[i, 0]), y=float(vel[i, 1])),
-                goal=Point(x=float(goal[i, 0]), y=float(goal[i, 1])),
-                path=path,
-                desired_speed=float(speed[i]),
-                radius=float(radius[i]),
-            )
-        )
-    return agents
-
-
-def _div(a, b):
-    return a / b if b else float("nan")
-
-
-def compare(pred, truth, threshold):
-    """Field and breach metrics for one predicted grid against one truth grid."""
+def compare(pred, truth, threshold, mask=None):
+    """Field and breach metrics at walkable locations."""
+    pred_local = local_density(pred, radius=1)
+    truth_local = local_density(truth, radius=1)
+    if mask is not None:
+        pred, truth, pred_local, truth_local = (a[mask] for a in (pred, truth, pred_local, truth_local))
     diff = pred - truth
-    pb = pred >= threshold
-    tb = truth >= threshold
+    pb = pred_local >= threshold
+    tb = truth_local >= threshold
     tp = int(np.count_nonzero(pb & tb))
     fp = int(np.count_nonzero(pb & ~tb))
     fn = int(np.count_nonzero(~pb & tb))
 
-    precision = _div(tp, tp + fp) if (tp + fp) else (1.0 if not tb.any() else 0.0)
-    recall = _div(tp, tp + fn) if (tp + fn) else float("nan")
-    f1 = (2 * precision * recall / (precision + recall)
-          if precision == precision and recall == recall and (precision + recall) > 0
-          else float("nan"))
+    precision = tp / (tp + fp) if (tp + fp) else (1.0 if not tb.any() else 0.0)
+    recall = tp / (tp + fn) if (tp + fn) else None
+    f1 = 2 * tp / (2 * tp + fp + fn) if (2 * tp + fp + fn) else None
 
     busy = truth >= 0.5
-    busy_mae = float(np.abs(diff[busy]).mean()) if busy.any() else float("nan")
+    busy_mae = float(np.abs(diff[busy]).mean()) if busy.any() else None
 
     pf = pred.ravel()
     tf = truth.ravel()
     pf_c = pf - pf.mean()
     tf_c = tf - tf.mean()
     denom = float(np.sqrt((pf_c ** 2).sum() * (tf_c ** 2).sum()))
-    corr = float((pf_c * tf_c).sum() / denom) if denom > 0 else float("nan")
+    corr = float((pf_c * tf_c).sum() / denom) if denom > 0 else None
 
     return {
         "mae": float(np.abs(diff).mean()),
@@ -133,7 +83,7 @@ def compare(pred, truth, threshold):
         "corr": corr,
         "pop_pred": float(pred.sum()),
         "pop_truth": float(truth.sum()),
-        "peak_error": float(abs(float(pred.max()) - float(truth.max()))),
+        "peak_error": float(abs(pred_local.max() - truth_local.max())),
         "tp": tp, "fp": fp, "fn": fn,
         "precision": precision, "recall": recall, "f1": f1,
     }
@@ -150,17 +100,34 @@ def first_breach(masks):
     return first
 
 
-def score_cut(engine, npz, meta, cut_sec):
-    dt = meta["tick_duration_sec"]
-    density = npz["density"]
-    cut_tick = int(round(cut_sec / dt))
-    cut_grid = density[cut_tick].astype(np.float64)
+def crowd_metrics(npz, tick, cut_sec, sample_sec):
+    """Descriptive reference-only metrics when the archive contains tracks."""
+    if "track_offsets" not in npz:
+        return None
+    start, stop = npz["track_offsets"][tick:tick + 2]
+    positions = npz["track_xy"][start:stop]
+    radii = npz["track_radius"][start:stop]
+    exits = npz["exit_times"]
+    distances = nearest_neighbor_distances(positions)
+    return {
+        "reference_people": len(positions),
+        "reference_mean_nearest_neighbor_m": float(distances.mean()) if distances.size else None,
+        "reference_overlap_rate": overlap_rate(positions, radii),
+        "reference_exits_since_cut": int(exit_time_curve(exits[exits > cut_sec], [sample_sec])[0]),
+    }
 
-    agents = agents_from_cut(npz, cut_tick)
+
+def score_cut(engine, npz, meta, cut_tick, density=None, times=None):
+    density = npz["density"] if density is None else density
+    times = sample_times(npz, meta) if times is None else times
+    restore_cut(engine, npz, meta, cut_tick, times)
+    cut_sec = engine.sim_time
+    cut_grid = density[cut_tick].astype(np.float64)
+    walkable = np.asarray(engine.grid) != CellType.WALL.value
 
     t0 = time.perf_counter()
     engine.prediction_engine.forecast(
-        agents, engine.grid, engine.walls_cache, engine.gates, engine.exits,
+        engine.agents, engine.grid, engine.walls_cache, engine.gates, engine.exits,
         sim_time_sec=cut_sec,
     )
     forecast_ms = (time.perf_counter() - t0) * 1000.0
@@ -168,49 +135,62 @@ def score_cut(engine, npz, meta, cut_sec):
     pred_grids = engine.prediction_engine.last_forecast_grids or []
 
     rows = []
+    prediction_masks, reference_masks = [], []
+    tracks = None
+    if "track_offsets" in npz:
+        tracks = {key: npz[key] for key in ("track_offsets", "track_xy", "track_radius", "exit_times")}
     for offset, pgrid in pred_grids:
-        truth_tick = cut_tick + int(round(offset / dt))
-        if truth_tick >= density.shape[0]:
+        truth_tick = tick_at(times, cut_sec + offset)
+        if truth_tick is None:
             continue
         truth = density[truth_tick].astype(np.float64)
-        rows.append({
+        row = {
             "offset_sec": offset,
-            "model": compare(pgrid.astype(np.float64), truth, PILEUP_DENSITY),
-            "persistence": compare(cut_grid, truth, PILEUP_DENSITY),
-        })
+            "model": compare(pgrid.astype(np.float64), truth, PILEUP_DENSITY, walkable),
+            "persistence": compare(cut_grid, truth, PILEUP_DENSITY, walkable),
+        }
+        if tracks is not None:
+            row["crowd_metrics"] = crowd_metrics(tracks, truth_tick, cut_sec, times[truth_tick])
+        rows.append(row)
+        prediction_masks.append((offset, walkable & (local_density(pgrid, radius=1) >= PILEUP_DENSITY)))
+        reference_masks.append((offset, walkable & (local_density(truth, radius=1) >= PILEUP_DENSITY)))
 
-    model_breach = first_breach([(o, g >= PILEUP_DENSITY) for o, g in pred_grids])
-    truth_breach = first_breach([
-        (o, density[cut_tick + int(round(o / dt))].astype(np.float64) >= PILEUP_DENSITY)
-        for o, _ in pred_grids
-        if cut_tick + int(round(o / dt)) < density.shape[0]
-    ])
+    model_breach = first_breach(prediction_masks)
+    truth_breach = first_breach(reference_masks)
 
-    leads, missed = [], 0
+    leads, eta_errors, missed = [], [], 0
+    already_breached = local_density(cut_grid, radius=1) >= PILEUP_DENSITY
     for cell, t_truth in truth_breach.items():
+        if already_breached[cell]:
+            continue
         t_pred = model_breach.get(cell)
         if t_pred is None:
             missed += 1
         else:
-            leads.append(t_truth - t_pred)
+            leads.append(t_truth)
+            eta_errors.append(t_pred - t_truth)
 
     return {
         "cut_sec": cut_sec,
-        "agents": len(agents),
+        "cut_tick": cut_tick,
+        "agents": len(engine.agents),
         "forecast_ms": round(forecast_ms, 1),
         "rows": rows,
         "lead": {
             "mean_sec": round(statistics.fmean(leads), 1) if leads else None,
+            "mean_eta_bias_sec": round(statistics.fmean(eta_errors), 1) if eta_errors else None,
             "matched_cells": len(leads),
             "missed_cells": missed,
-            "truth_breach_cells": len(truth_breach),
-            "false_alarm_cells": sum(1 for c in model_breach if c not in truth_breach),
+            "truth_breach_cells": len(leads) + missed,
+            "false_alarm_cells": sum(
+                1 for c in model_breach if c not in truth_breach and not already_breached[c]
+            ),
         },
     }
 
 
 def _agg(values):
-    vals = [v for v in values if v == v]
+    vals = [v for v in values if v is not None]
     return statistics.fmean(vals) if vals else float("nan")
 
 
@@ -225,17 +205,21 @@ def main():
     out_dir = pathlib.Path(args.out)
     npz_path = out_dir / f"trajectory_{args.scenario}.npz"
     meta_path = out_dir / f"trajectory_{args.scenario}.json"
-    if not npz_path.exists():
-        sys.exit(f"missing {npz_path.name}; run scripts/record_trajectory.py first.")
+    if not (npz_path.is_file() and meta_path.is_file()):
+        sys.exit(f"replay requires both {npz_path.name} and {meta_path.name}")
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     npz = np.load(npz_path)
 
-    engine = build_engine(meta)
-    if args.model:
-        engine.prediction_engine.spatial_model = args.model
-
-    cuts = [score_cut(engine, npz, meta, float(c)) for c in meta["cuts_sec"]]
+    cuts = []
+    density, times = npz["density"], sample_times(npz, meta)
+    for cut_tick in recorded_cuts(meta):
+        engine = build_engine(meta)
+        if args.model:
+            engine.prediction_engine.spatial_model = args.model
+        cuts.append(score_cut(engine, npz, meta, cut_tick, density=density, times=times))
+    if not any(cut["rows"] for cut in cuts):
+        sys.exit("No forecast snapshots match the recorded sample times")
 
     print(f"\n# Forecast accuracy - scenario '{meta['scenario']}', seed {meta['seed']}")
     print(f"model={engine.prediction_engine.spatial_model}, "
@@ -273,7 +257,7 @@ def main():
     for c in cuts:
         lead = c["lead"]
         mean = "-" if lead["mean_sec"] is None else f"{lead['mean_sec']}s"
-        print(f"| {c['cut_sec']:.0f}s | {c['agents']} | {c['forecast_ms']:.0f} "
+        print(f"| {c['cut_sec']:g}s | {c['agents']} | {c['forecast_ms']:.0f} "
               f"| {mean} | {lead['matched_cells']} | {lead['missed_cells']} "
               f"| {lead['false_alarm_cells']} |")
 
@@ -295,11 +279,17 @@ def main():
     path.write_text(json.dumps({
         "scenario": meta["scenario"],
         "model": engine.prediction_engine.spatial_model,
+        "reference_source": meta.get("reference_source", "simulation"),
+        "geometry_source": geometry_source(meta),
+        "density_units": "people_per_square_metre",
+        "breach_metric": "radius_1_local_mean_at_forecast_snapshots",
+        "scored_cells": "all_walkable",
         "threshold": PILEUP_DENSITY,
-        "notes": ("Truth is the seeded live simulation, so this measures whether the "
-                  "forecast reproduces the Social Force Model - not real-world validity."),
+        "replay_version": meta.get("version", 1),
+        "clock_source": "recorded" if "sim_times" in npz else "legacy_post_tick_inferred",
+        "gate_state_source": "recorded_per_cut" if "cut_gates" in meta else "legacy_defaults",
         "cuts": cuts,
-    }, indent=2), encoding="utf-8")
+    }, indent=2, allow_nan=False), encoding="utf-8")
     print(f"wrote {path}")
 
 

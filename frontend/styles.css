@@ -1384,6 +1384,54 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .legend-swatch.agent { background: var(--accent-blue); border-radius: 50%; }
 .legend-swatch.rerouted { background: var(--severity-warning); border-radius: 50%; }
 .legend-swatch.bottleneck { background: var(--severity-critical); border-radius: 2px; opacity: 0.6; }
+.legend-swatch.observed-person { background: #f0abfc; border-radius: 50%; }
+.legend-swatch.observed-coverage { border: 1px solid #5eead4; background: rgba(45, 212, 191, 0.13); }
+
+.panel-detail {
+    margin: 6px 0;
+    color: var(--text-secondary);
+    font-size: 0.72rem;
+    line-height: 1.5;
+}
+
+.panel-detail:empty {
+    display: none;
+}
+
+#vision-status[data-observation-status="fresh"] {
+    color: #5eead4;
+    background: rgba(45, 212, 191, 0.1);
+}
+
+#vision-status[data-observation-status="stale"],
+#vision-status[data-observation-status="uncalibrated"] {
+    color: var(--severity-warning);
+}
+
+.camera-field {
+    display: block;
+    margin-top: 8px;
+    color: var(--text-secondary);
+    font-size: 0.7rem;
+}
+
+.camera-id-input {
+    width: 100%;
+    margin-top: 4px;
+    padding: 6px 8px;
+    color: var(--text-primary);
+    background: var(--bg-input);
+    border: var(--glass-border);
+    border-radius: var(--radius-sm);
+    font: inherit;
+    font-size: 0.72rem;
+}
+
+button:disabled,
+input:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
 
 /* ─── Tooltip ─── */
 .tooltip {

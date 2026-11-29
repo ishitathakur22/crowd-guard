@@ -45,6 +45,7 @@ weights/
 *.db
 autopilot_log.jsonl
 backend/data/autopilot_log.jsonl
+backend/data/vision_calibration.json
 *.jsonl
 coverage.xml
 .coverage

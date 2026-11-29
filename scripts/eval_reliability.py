@@ -1,11 +1,8 @@
 """
 Reliability check: is `p_exceed` an honest probability?
 
-The dashboard now shows statements like "62% chance of exceeding LoS E here within
-10 minutes". Nothing has ever verified that events predicted at 70% actually occur
-about 70% of the time. A systematically over-confident probability is worse than no
-probability at all: an operator who trusts it makes worse decisions than one given
-nothing, because the number carries false authority.
+Measure whether the ensemble's exceedance scores match observed breach frequencies
+in simulated replay.
 
 Method
 ------
@@ -39,24 +36,24 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-for p in (ROOT, ROOT / "scripts"):
-    if str(p) not in sys.path:
-        sys.path.insert(0, str(p))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
 
+from backend.density import local_density  # noqa: E402
+from backend.models import CellType  # noqa: E402
 from backend.prediction import PILEUP_DENSITY  # noqa: E402
-from eval_forecast import agents_from_cut, build_engine  # noqa: E402
+from scripts.replay import (  # noqa: E402
+    build_engine, geometry_source, recorded_cuts, restore_cut, sample_times, tick_at,
+)
 
 
-def observed_breach(density, cut_tick, horizon_steps, dt):
-    """Did each cell reach the threshold at any point inside the horizon?"""
+def observed_breach(density, snapshot_ticks):
+    """Did each cell reach the operational threshold at a scored snapshot?"""
     peak = np.zeros(density.shape[1:], dtype=np.float64)
-    for step in range(horizon_steps + 1):
-        tick = cut_tick + step
-        if tick >= density.shape[0]:
-            break
-        np.maximum(peak, density[tick], out=peak)
+    for tick in snapshot_ticks:
+        np.maximum(peak, local_density(density[tick], radius=1), out=peak)
     return peak >= PILEUP_DENSITY
 
 
@@ -83,10 +80,13 @@ def reliability_report(predicted, observed, bins=10):
 
     brier = float(np.mean((predicted - observed.astype(float)) ** 2))
     base_rate = float(observed.mean())
+    climatology_brier = base_rate * (1 - base_rate)
 
     return {
         "bins": rows,
         "brier": brier,
+        "climatology_brier": climatology_brier,
+        "brier_skill": 1 - brier / climatology_brier if climatology_brier else None,
         "ece": ece,
         "base_rate": base_rate,
         "n": n_total,
@@ -98,21 +98,23 @@ def main():
     ap = argparse.ArgumentParser(description="Check whether p_exceed is calibrated.")
     ap.add_argument("--scenario", default="hotspot")
     ap.add_argument("--replicates", type=int, default=4)
+    ap.add_argument("--label", default=None)
     ap.add_argument("--out", default=str(ROOT / "benchmarks"))
     args = ap.parse_args()
 
     out_dir = pathlib.Path(args.out)
     npz_path = out_dir / f"trajectory_{args.scenario}.npz"
     meta_path = out_dir / f"trajectory_{args.scenario}.json"
-    if not npz_path.exists():
-        sys.exit(f"missing {npz_path.name}; run scripts/record_hotspot.py first")
+    if not (npz_path.is_file() and meta_path.is_file()):
+        sys.exit(f"replay requires both {npz_path.name} and {meta_path.name}")
+    if args.replicates < 2:
+        ap.error("reliability scoring requires at least two replicates")
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     npz = np.load(npz_path)
 
-    dt = meta["tick_duration_sec"]
     density = npz["density"].astype(np.float64)
-    horizon_steps = int(round(meta["horizon_minutes"] * 60.0 / dt))
+    times = sample_times(npz, meta)
 
     print(
         f"\n# Reliability of p_exceed - scenario '{args.scenario}', "
@@ -120,20 +122,21 @@ def main():
     )
     print(
         f"horizon {meta['horizon_minutes']:.0f} min "
-        f"({horizon_steps} ticks), threshold {PILEUP_DENSITY} p/m2, "
+        f"threshold {PILEUP_DENSITY} p/m2, "
         f"population {meta['population']['min']}-{meta['population']['max']}\n"
     )
 
     all_pred, all_obs = [], []
 
-    for cut_sec in meta["cuts_sec"]:
-        cut_tick = int(round(cut_sec / dt))
+    for cut_tick in recorded_cuts(meta):
         engine = build_engine(meta)
+        restore_cut(engine, npz, meta, cut_tick, times)
+        cut_sec = engine.sim_time
         pe = engine.prediction_engine
         pe.ensemble_replicates = args.replicates
 
         pe.forecast(
-            agents_from_cut(npz, cut_tick),
+            engine.agents,
             engine.grid, engine.walls_cache, engine.gates, engine.exits,
             sim_time_sec=float(cut_sec),
         )
@@ -142,19 +145,21 @@ def main():
             print(f"  cut {cut_sec:.0f}s: no exceedance produced; skipping")
             continue
 
-        obs = observed_breach(density, cut_tick, horizon_steps, dt)
-
-        # Restrict to cells the forecast even considered: an empty part of the venue
-        # sits at p = 0 and would otherwise dominate every bin.
-        relevant = (pe.exceedance > 0) | obs
-        predicted = pe.exceedance[relevant].ravel()
-        observed = obs[relevant].ravel()
+        snapshot_ticks = [tick_at(times, cut_sec + offset)
+                          for offset, _ in pe.last_forecast_grids]
+        if not snapshot_ticks or any(tick is None for tick in snapshot_ticks):
+            print(f"  cut {cut_sec:g}s: incomplete snapshot references; skipping")
+            continue
+        obs = observed_breach(density, snapshot_ticks)
+        walkable = np.asarray(engine.grid) != CellType.WALL.value
+        predicted = pe.exceedance[walkable]
+        observed = obs[walkable]
 
         all_pred.append(predicted)
         all_obs.append(observed)
 
         print(
-            f"  cut {cut_sec:.0f}s: {int(relevant.sum())} cells considered, "
+            f"  cut {cut_sec:g}s: {int(walkable.sum())} walkable cells considered, "
             f"{int(observed.sum())} actually breached, "
             f"mean p {predicted.mean():.3f}, observed {observed.mean():.3f}"
         )
@@ -181,32 +186,43 @@ def main():
           f"({rep['ece'] * 100:.1f} probability points)")
     print(f"**Base rate** (how often breach actually happened): {rep['base_rate']:.3f}")
     print(f"**Resolution** (sd of predictions): {rep['resolution']:.3f}")
+    if rep["brier_skill"] is not None:
+        print(f"**Brier skill vs observed base rate:** {rep['brier_skill']:+.4f}")
 
     # A verdict, because a table alone does not tell an operator what to do.
-    if rep["ece"] <= 0.05 and rep["brier"] < 0.20:
+    if rep["brier_skill"] is None:
+        verdict = "ONE OUTCOME on this replay. Both breach and no-breach samples are needed."
+    elif rep["resolution"] <= 1e-12:
+        verdict = "CONSTANT OUTPUT across the evaluated cells. No spatial discrimination."
+    elif rep["ece"] <= 0.05 and rep["brier_skill"] > 0:
         verdict = (
-            "CALIBRATED - predicted probabilities match observed frequencies. "
-            "Safe to surface as a probability and to gate the autopilot on it."
+            "LOW SIMULATION CALIBRATION ERROR on the evaluated replay."
         )
     elif rep["ece"] <= 0.15:
         verdict = (
-            "MARGINALLY CALIBRATED - usable, but the probability should be read as "
-            "a band rather than a precise number."
+            "MODERATE SIMULATION CALIBRATION ERROR on the evaluated replay."
         )
     else:
         verdict = (
-            "NOT CALIBRATED - the probability is misleading. Either disable the "
-            "ensemble (ensemble_replicates = 0) or treat p_exceed as a ranking only, "
-            "never as a probability."
+            "HIGH SIMULATION CALIBRATION ERROR on the evaluated replay."
         )
     print(f"\n**Verdict:** {verdict}")
 
-    path = out_dir / f"reliability_{args.scenario}.json"
+    suffix = f"_{args.label}" if args.label else ""
+    path = out_dir / f"reliability_{args.scenario}{suffix}.json"
     path.write_text(json.dumps({
         "scenario": args.scenario,
+        "reference_source": meta.get("reference_source", "simulation"),
+        "geometry_source": geometry_source(meta),
+        "replay_version": meta.get("version", 1),
+        "clock_source": "recorded" if "sim_times" in npz else "legacy_post_tick_inferred",
+        "breach_metric": "radius_1_local_mean_at_forecast_snapshots",
+        "scored_cells": "all_walkable",
         "replicates": args.replicates,
         "threshold": PILEUP_DENSITY,
         "brier": rep["brier"],
+        "climatology_brier": rep["climatology_brier"],
+        "brier_skill": rep["brier_skill"],
         "ece": rep["ece"],
         "base_rate": rep["base_rate"],
         "resolution": rep["resolution"],

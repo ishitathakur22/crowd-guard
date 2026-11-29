@@ -6,6 +6,8 @@ prediction forecasting, dynamic rerouting, and gate actuation.
 import os
 import threading
 import time
+from collections import deque
+from math import isfinite
 import numpy as np
 from typing import List, Dict, Tuple, Optional
 from .models import (
@@ -18,11 +20,13 @@ from .pathfinding import (
     a_star_search, compute_alternative_routes, build_flow_field, flow_path
 )
 from .physics import SocialForceModel
-from .density import DensityAnalyzer
+from .physics_parameters import DEFAULT_SFM, SFMParameters
+from .density import DensityAnalyzer, local_density
 from .prediction import PredictionEngine
 from .ingress import ArrivalModel
 from .autopilot import Autopilot
 from .rng import Rng, seed_from_env
+from .observations import ObservationFrame, covered_people, rasterize_coverage
 
 
 # Simulated seconds advanced by one engine tick. The physics integrator runs at
@@ -40,12 +44,22 @@ MAX_REROUTES_PER_TICK = 40
 # Operator gate diverts ("send N% of Gate A's new arrivals to Gate B") last this long
 # in simulated seconds unless re-issued.
 DIVERT_DURATION_SEC = 120.0
+OBSERVATION_MAX_AGE_SEC = 2.0
 
 
 class SimulationEngine:
-    def __init__(self, width: int = 40, height: int = 30, seed: Optional[int] = None):
+    def __init__(self, width: int = 40, height: int = 30, seed: Optional[int] = None,
+                 *, venue=None, measured_arrivals=None, shadow_mode: bool = False,
+                 observation_max_age_sec: float = OBSERVATION_MAX_AGE_SEC,
+                 sfm_parameters: Optional[SFMParameters] = None):
+        if not isfinite(observation_max_age_sec) or observation_max_age_sec <= 0:
+            raise ValueError("Observation age limit must be finite and positive")
+        if venue is not None:
+            width, height = venue.width, venue.height
         self.width = width
         self.height = height
+        self.venue = venue
+        self.measured_arrivals = measured_arrivals
         # One seed decides the whole run: arrivals, spawn jitter, demographic
         # draws, gate selection and the physics separation all come from
         # substreams derived from it. Without this two runs are incomparable and
@@ -53,7 +67,7 @@ class SimulationEngine:
         self.rng = Rng(seed if seed is not None else seed_from_env())
         self.seed = self.rng.seed
 
-        self.grid = self._generate_default_grid()
+        self.grid = venue.grid() if venue is not None else self._generate_default_grid()
         # Published snapshots. `update()` runs on an executor thread while the
         # websocket broadcaster reads state on the event loop, so the reader must
         # never touch `self.agents` - it would iterate a list that is being mutated
@@ -62,6 +76,20 @@ class SimulationEngine:
         self._state_lock = threading.Lock()
         self._state_snapshot: Optional[dict] = None
         self._heatmap_snapshot: Optional[dict] = None
+        self._published_frame: Optional[ObservationFrame] = None
+        self._observation_lock = threading.Lock()
+        self._observation: Optional[ObservationFrame] = None
+        self._observation_coverage = None
+        self._observation_start = None
+        self._last_observed_arrival_time = None
+        self._observation_available = False
+        self._retired_sessions = deque(maxlen=64)
+        self._observation_max_age = observation_max_age_sec
+        self._coverage = None
+        self._applied_frame: Optional[ObservationFrame] = None
+        self._applied_source = None
+        self._shadow_mode = shadow_mode or venue is not None
+        self._observation_metadata = self._observation_status(None, None, False, time.monotonic())
 
         self.agents: List[Agent] = []
         self.real_agents: List[Dict] = []  # Added for Vision Pipeline
@@ -76,12 +104,15 @@ class SimulationEngine:
         
         # Physics engine. One tick covers TICK_DURATION_SEC of simulated time,
         # which takes several integrator substeps at dt=0.1s.
-        self.sfm = SocialForceModel(dt=0.1, rng=self.rng.derive("sfm"))
+        self.sfm_parameters = sfm_parameters
+        self.sfm = SocialForceModel(dt=0.1, rng=self.rng.derive("sfm"),
+                                    grid_width=width, grid_height=height,
+                                    parameters=sfm_parameters or DEFAULT_SFM)
         self.physics_substeps = max(1, int(round(TICK_DURATION_SEC / self.sfm.dt)))
         self.walls_cache = self._get_walls()
         
         # Density analyzer
-        self.density_analyzer = DensityAnalyzer(width, height)
+        self.density_analyzer = DensityAnalyzer(width, height, local_radius=1)
         self.zone_densities: List[ZoneDensity] = []
         self.hazard_zones: List[HazardZone] = []
         self.density_heatmap: List[List[float]] = []
@@ -90,6 +121,8 @@ class SimulationEngine:
         # Prediction engine
         self.prediction_engine = PredictionEngine(width, height, rng=self.rng.derive("predict"))
         self.predictions: List[PredictionSnapshot] = []
+        self.forecast_source = None
+        self.forecast_observation = None
         self.prediction_interval = 10  # Run forecast every N ticks
         # Replicates per forecast, for the exceedance probability. OFF by default.
         #
@@ -141,6 +174,10 @@ class SimulationEngine:
         self.concessions: List[Point] = [
             Point(x=20.0, y=5.0), Point(x=20.0, y=25.0)
         ]
+        if venue is not None:
+            self.gates = [Point(x=x, y=y) for x, y in (g.position for g in venue.gates)]
+            self.exits = [Point(x=x, y=y) for x, y in venue.exits]
+            self.concessions = [Point(x=x, y=y) for x, y in venue.concessions]
         
         # Digital signage
         self.signs: List[SignageState] = [
@@ -148,9 +185,16 @@ class SimulationEngine:
             SignageState(sign_id="sign_fork_b", position=Point(x=22.0, y=10.0), message="→ Exit A", direction="RIGHT"),
             SignageState(sign_id="sign_fork_c", position=Point(x=22.0, y=20.0), message="↓ Exit B", direction="DOWN"),
         ]
+        if venue is not None:
+            self.signs = []
         
         # Initialize gates on grid
         self._setup_venue_elements()
+        self.gate_advisories: List[dict] = []
+        if measured_arrivals is not None:
+            unknown = set(measured_arrivals.gate_ids) - {g.gate_id for g in self.gate_objects}
+            if unknown:
+                raise ValueError(f"Measured arrivals name unknown gates: {', '.join(sorted(unknown))}")
 
         # Arrival model — real hourly ingress curve measured from pedestrian
         # sensors, used both to drive live spawning and to tell the forecaster
@@ -162,8 +206,10 @@ class SimulationEngine:
             scale=2.0,
             rng=self.rng.derive("ingress"),
         )
-        self.auto_ingress = True
-        self.prediction_engine.set_arrival_model(self.arrival_model, self.gates)
+        self.auto_ingress = venue is None or measured_arrivals is not None
+        self.prediction_engine.set_arrival_model(self.arrival_model if venue is None else None, self.gates)
+        self.prediction_engine.measured_arrivals = measured_arrivals
+        self.prediction_engine.gate_ids = tuple(g.gate_id for g in self.gate_objects)
 
         # Fractional admit capacity carried between ticks, per gate, so rates
         # below one person per tick (e.g. a throttled 0.5/s gate) still admit.
@@ -190,27 +236,30 @@ class SimulationEngine:
         
         # Wall layout: creates a venue with corridors, chokepoints, and multiple paths
         # Central wall with gap (main chokepoint)
-        for y in range(6, 24):
-            if y not in (13, 14, 15, 16):  # Gap in the middle
+        for y in range(6, min(24, self.height)):
+            if self.width > 15 and y not in (13, 14, 15, 16):  # Gap in the middle
                 grid[y][15] = CellType.WALL.value
         
         # Upper barrier (forces traffic through specific corridors)
-        for y in range(0, 8):
-            grid[y][25] = CellType.WALL.value
+        if self.width > 25:
+            for y in range(min(8, self.height)):
+                grid[y][25] = CellType.WALL.value
             
         # Lower barrier
-        for y in range(22, 30):
-            grid[y][25] = CellType.WALL.value
+            for y in range(22, min(30, self.height)):
+                grid[y][25] = CellType.WALL.value
             
         # Small obstacles creating secondary chokepoints
-        for x in range(30, 34):
-            grid[14][x] = CellType.WALL.value
-            grid[15][x] = CellType.WALL.value
+        if self.height > 15:
+            for x in range(30, min(34, self.width)):
+                grid[14][x] = CellType.WALL.value
+                grid[15][x] = CellType.WALL.value
         
         # Corridor walls (upper passage)
-        for x in range(8, 14):
-            grid[5][x] = CellType.WALL.value
-            grid[8][x] = CellType.WALL.value
+        if self.height > 8:
+            for x in range(8, min(14, self.width)):
+                grid[5][x] = CellType.WALL.value
+                grid[8][x] = CellType.WALL.value
         
         return grid
         
@@ -229,7 +278,7 @@ class SimulationEngine:
             if 0 <= gy < self.height and 0 <= gx < self.width:
                 self.grid[gy][gx] = CellType.GATE.value
             self.gate_objects.append(GateState(
-                gate_id=f"gate_{i}",
+                gate_id=self.venue.gates[i].gate_id if self.venue is not None else f"gate_{i}",
                 position=g,
                 throughput_per_sec=3.5,
                 target_rate_per_sec=3.5,
@@ -269,10 +318,20 @@ class SimulationEngine:
             # Jitter to prevent stacking
             jitter_x = self.rng.uniform(0.1, 0.9)
             jitter_y = self.rng.uniform(-0.4, 0.4)
-            actual_start = Point(x=start.x + jitter_x, y=start.y + jitter_y)
+            if self.venue is None:
+                actual_start = Point(x=start.x + jitter_x, y=start.y + jitter_y)
+            else:
+                inward_x, inward_y = self.venue.gates[g_idx].inward
+                centre_x, centre_y = int(start.x) + 0.5, int(start.y) + 0.5
+                forward = min(jitter_x, 0.4)
+                actual_start = Point(x=centre_x + inward_x * forward - inward_y * jitter_y,
+                                     y=centre_y + inward_y * forward + inward_x * jitter_y)
+                if (not 0 <= actual_start.x < self.width or not 0 <= actual_start.y < self.height
+                        or self.grid[int(actual_start.y)][int(actual_start.x)] == CellType.WALL.value):
+                    actual_start = Point(x=centre_x, y=centre_y)
             
             # Choose destination
-            if self.rng.random() > 0.6:
+            if self.concessions and self.rng.random() > 0.6:
                 goal = self.rng.choice(self.concessions)
             else:
                 goal = self.rng.choice(self.exits)
@@ -280,13 +339,20 @@ class SimulationEngine:
             # Choose demographic profile
             profile_name = self.rng.choices(profiles, weights=profile_weights, k=1)[0]
             profile = AGENT_PROFILES[profile_name]
+            if self.sfm_parameters is None:
+                desired_speed = profile.desired_speed + self.rng.uniform(-0.15, 0.15)
+            else:
+                desired_speed = self.rng.gen.normal(
+                    self.sfm_parameters.desired_speed_mean, self.sfm_parameters.desired_speed_std
+                )
+                desired_speed = float(np.clip(desired_speed, 0.3, 3.5))
                 
             agent = Agent(
                 id=self.agent_id_counter,
                 pos=actual_start,
                 goal=goal,
                 path=[],
-                desired_speed=profile.desired_speed + self.rng.uniform(-0.15, 0.15),
+                desired_speed=desired_speed,
                 radius=profile.radius,
                 mass=profile.mass,
                 profile=profile_name,
@@ -311,7 +377,7 @@ class SimulationEngine:
             self.prediction_engine.update_ingress_estimate(spawned)
         return spawned
 
-    def _admit_arrivals(self, arrivals: int):
+    def _admit_arrivals(self, arrivals: int, measured_counts=None):
         """
         Queue new arrivals at gates, then admit as many as each gate's current
         target rate allows this tick. Everyone else keeps waiting outside, so
@@ -332,6 +398,9 @@ class SimulationEngine:
                 {"origin": k, "target": d["target"], "pct": d["pct"], "started_by": d.get("source", "operator")},
             )
         by_id = {g.gate_id: g for g in self.gate_objects}
+        if measured_counts is not None:
+            for gate_id, count in measured_counts.items():
+                by_id[gate_id].queue_length += count
 
         # People already queued at a gate that has since closed walk to an open one.
         # Without this they wait forever: a closed gate admits at rate 0, so its
@@ -396,44 +465,160 @@ class SimulationEngine:
         self.prediction_engine.update_ingress_estimate(total_admitted)
 
 
-    def ingest_real_data(self, real_agents_data: List[Dict]):
-        """
-        Accept camera detections and expose them for the dashboard and physics.
+    @property
+    def shadow_mode(self) -> bool:
+        return self._shadow_mode
 
-        Two things were wrong here.
+    def ingest_observation(self, frame: ObservationFrame) -> bool:
+        """Publish one immutable producer frame. A session has increasing sequence numbers."""
+        with self._observation_lock:
+            previous = self._observation
+            if frame.session_id in self._retired_sessions:
+                return False
+            if previous is not None and frame.session_id == previous.session_id:
+                if (frame.sequence <= previous.sequence or frame.captured_at < previous.captured_at
+                        or frame.camera_id != previous.camera_id or frame.source != previous.source):
+                    return False
+            else:
+                if previous is not None:
+                    self._retired_sessions.append(previous.session_id)
+                self._observation_start = frame.captured_at
+            if self._frame_source(previous) != self._frame_source(frame) or (
+                previous is not None and previous.coverage != frame.coverage
+            ):
+                self._observation_coverage = (
+                    rasterize_coverage(frame.coverage, self.width, self.height)
+                    if frame.coverage and frame.calibration_revision is not None else None
+                )
+            self._observation = frame
+            self._observation_available = True
+            self._shadow_mode = True
+            self.sim_speed = 1.0
+        return True
 
-        **It corrupted the forecast.** `len(real_agents_data)` was passed to
-        `update_ingress_estimate`, but that number is the count of people currently
-        *visible*, not the count who arrived this tick. It was also inflated two- or
-        threefold by the duplicate detectors. So enabling vision silently overwrote
-        the forecaster's arrival rate with a view count, and made the forecast worse.
+    def clear_observation(self, session_id: Optional[str] = None):
+        """Invalidate a stopped stream while keeping its metadata for the operator."""
+        with self._observation_lock:
+            current = self._observation
+            if current is not None and session_id in (None, current.session_id):
+                self._retired_sessions.append(current.session_id)
+                self._observation_available = False
 
-        **It reached no safety metric.** Density, Fruin LoS, hazard zones and every
-        early warning were computed from `self.agents` alone, so a camera seeing a
-        crush produced no warning. Detections are now published as `real_agents` and
-        folded into the density grid that the analyzer reads, so vision and simulation
-        describe one world instead of two.
-        """
-        self.real_agents = list(real_agents_data or [])
-        # Deliberately NOT feeding the ingress estimate: a headcount is not an
-        # arrival rate, and treating it as one made the forecast worse whenever the
-        # camera was on.
+    @staticmethod
+    def _frame_source(frame):
+        if frame is not None:
+            return (frame.source, frame.camera_id, frame.session_id, frame.calibration_revision)
+        return None
+
+    def _observation_status(self, frame, coverage, available, now):
+        status = "simulation"
+        reason = None
+        age = None
+        if frame is None:
+            if self.shadow_mode:
+                status, reason = "unavailable", "awaiting_observation"
+        else:
+            age = frame.age(now)
+            status = "fresh"
+            if not available:
+                status, reason = "unavailable", "stream_unavailable"
+            elif age > self._observation_max_age:
+                status, reason = "stale", "frame_stale"
+            elif coverage is None:
+                status, reason = "uncalibrated", "calibration_required"
+            elif not coverage.any():
+                status, reason = "uncalibrated", "coverage_empty"
+        return {
+            "status": status,
+            "source": frame.source if frame else None,
+            "source_id": frame.camera_id if frame else None,
+            "session_id": frame.session_id if frame else None,
+            "sequence": frame.sequence if frame else None,
+            "captured_at": frame.captured_at if frame else None,
+            "calibration_revision": frame.calibration_revision if frame else None,
+            "age_sec": round(age, 3) if age is not None else None,
+            "max_age_sec": self._observation_max_age,
+            "coverage": None,
+            "observed_count": None,
+            "fallback_reason": reason,
+            "shadow_mode": self.shadow_mode,
+        }
+
+    def _select_observation(self):
+        """Take one frame and calibration snapshot for every consumer in this tick."""
+        with self._observation_lock:
+            frame = self._observation
+            coverage = self._observation_coverage
+            available = self._observation_available
+            start = self._observation_start
+        if coverage is not None:
+            coverage = coverage.copy()
+            for x, y in self.walls_cache:
+                coverage[y, x] = False
+        metadata = self._observation_status(frame, coverage, available, time.monotonic())
+        observed = metadata["status"] == "fresh"
+        self._applied_frame = frame if observed else None
+        switched = (
+            self._applied_source != self._frame_source(self._applied_frame)
+            or self._observation_metadata["shadow_mode"] != self.shadow_mode
+            or not np.array_equal(self._coverage, coverage if observed else None)
+        )
+        self._applied_source = self._frame_source(self._applied_frame)
+        self._coverage = coverage if observed else None
+        self._observation_metadata = metadata
+        self.real_agents = []
+        if observed:
+            for p in covered_people(frame.people, coverage):
+                self.real_agents.append({"x": p.x, "y": p.y, "track_id": p.track_id,
+                                         "id": f"observed_{p.track_id}" if p.track_id is not None
+                                         else f"observed_{len(self.real_agents)}",
+                                         "confidence": p.confidence, "class_id": 0})
+            metadata["coverage"] = coverage.tolist()
+            metadata["observed_count"] = len(self.real_agents)
+        arrival_time = None
+        if observed:
+            arrival_time = frame.captured_at if frame.source == "replay" else frame.captured_at - start
+        return switched, arrival_time
+
+    def _reset_forecast(self):
+        self.prediction_engine.reset_forecast()
+        self.predictions = []
+        self.forecast_source = None
+        self.forecast_observation = None
             
     def update(self):
         """Main simulation tick."""
+        if self._state_snapshot is None:
+            self._read_snapshot()
         self.tick_count += 1
         # The clock advances by the world time this tick actually simulates.
         # sim_speed controls how often ticks run in wall-clock time, not how
         # much simulated time each one represents.
         self.sim_time += TICK_DURATION_SEC
+        switched, observed_time = self._select_observation()
+        if switched:
+            self._last_observed_arrival_time = None
+            self._reset_forecast()
+            self.density_analyzer.density_history.clear()
+            self.density_analyzer.active_alerts.clear()
+            self.density_analyzer.alert_cooldown.clear()
+            self._flow_cache = None
+            if self.shadow_mode:
+                self._diverts.clear()
+                for gate in self.gate_objects:
+                    self.autopilot.clear_pending(gate.gate_id)
 
-        # 0. Ingress — admit arrivals from the measured hourly curve
+        # 0. Ingress - queue and admit arrivals at each gate
         arrivals = 0
+        measured = None
         if self.auto_ingress:
-            arrivals = self.arrival_model.draw_arrivals(self.sim_time, TICK_DURATION_SEC)
+            if self.measured_arrivals is not None:
+                measured = self._sample_measured_arrivals(observed_time)
+            elif not self.shadow_mode:
+                arrivals = self.arrival_model.draw_arrivals(self.sim_time, TICK_DURATION_SEC)
         # Always run the admit step: queued people keep entering even if new
         # arrivals are paused.
-        self._admit_arrivals(arrivals)
+        self._admit_arrivals(arrivals, measured)
 
         # 1. Update positions using Social Force Model
         for _ in range(self.physics_substeps):
@@ -472,9 +657,14 @@ class SimulationEngine:
         self.agents = [a for a in self.agents if a.status != "arrived"]
         
         # 3. Density analysis
-        raw_density = self.density_analyzer.compute_raw_density(self.agents)
-        self.density_heatmap = self.density_analyzer.get_density_grid_for_heatmap(self.agents)
-        self.flow_vectors = self.density_analyzer.get_flow_vectors_for_viz(self.agents)
+        walkable = np.asarray(self.grid) != CellType.WALL.value
+        raw_density = self.combined_density(walkable)
+        self.density_heatmap = self.density_analyzer.heatmap_from_density(raw_density)
+        self.flow_vectors = [
+            {**vector, "source": "simulation"}
+            for vector in self.density_analyzer.get_flow_vectors_for_viz(self.agents)
+            if self._coverage is None or not self._coverage[vector["y"], vector["x"]]
+        ]
         self.zone_densities = self.density_analyzer.classify_zones(raw_density)
         self.density_analyzer.update_history(raw_density)
         
@@ -497,33 +687,74 @@ class SimulationEngine:
         self._handle_rerouting(raw_density)
         
         # 7. Auto gate actuation
-        self._auto_gate_control(raw_density)
+        self.gate_advisories = self._auto_gate_control(raw_density)
         
         # 8. Update digital signage
         self._update_signage()
         
         # 9. Run prediction forecast periodically
-        if self.tick_count % self.prediction_interval == 0 and len(self.agents) > 5:
+        seeded = self._coverage is not None
+        forecast_clock = observed_time if seeded else self.sim_time
+        forecast_due = switched or self.tick_count % self.prediction_interval == 0
+        if seeded and forecast_clock - self.prediction_engine.forecast_made_at >= (
+            self.prediction_interval * TICK_DURATION_SEC
+        ):
+            forecast_due = True
+        allow_measured = seeded or not self.shadow_mode
+        can_forecast = seeded or len(self.agents) > 5 or (
+            self.measured_arrivals is not None and allow_measured
+        )
+        if forecast_due and can_forecast:
             self.predictions = self.prediction_engine.forecast(
                 self.agents, self.grid, self.walls_cache,
                 self.gates, self.exits,
-                sim_time_sec=self.sim_time,
+                sim_time_sec=forecast_clock,
+                initial_density=raw_density if seeded else None,
+                arrival_start_sec=observed_time,
+                allow_demo_arrivals=not self.shadow_mode,
+                allow_measured_arrivals=allow_measured,
             )
-        elif len(self.agents) <= 5:
-            self.prediction_engine.reset_forecast()
+            self.forecast_source = "simulation"
+            self.forecast_observation = None
+            if seeded:
+                self.forecast_source = "observed" if self._coverage[walkable].all() else "mixed"
+                self.forecast_observation = {
+                    k: v for k, v in self._observation_metadata.items() if k != "coverage"
+                }
+            if not self.predictions:
+                self.forecast_source = None
+                self.forecast_observation = None
+        elif not can_forecast:
+            self._reset_forecast()
 
         # 10. Early warnings: zones the forecast expects to pile up in the next 15 minutes
         self.forecast_warnings = self._enrich_warnings(
-            self.prediction_engine.early_warnings(raw_density, self.sim_time)
+            self.prediction_engine.early_warnings(raw_density, forecast_clock, walkable=walkable)
         )
 
         # 11. Autopilot: apply recommendations nobody has acted on within the response window
-        self.autopilot.evaluate(self)
+        if not self.shadow_mode:
+            self.autopilot.evaluate(self)
 
         # 12. Publish an immutable snapshot for the event loop to broadcast. Built
         # here, on the thread that owns the data, so no reader can observe a partly
         # updated crowd.
         self._publish_snapshot()
+
+    def _sample_measured_arrivals(self, observed_time):
+        """Advance measured ingress once per capture interval during an observed session."""
+        if self.shadow_mode:
+            start = self._last_observed_arrival_time
+            self._last_observed_arrival_time = observed_time
+            if start is None or observed_time is None or observed_time <= start:
+                return {}
+            duration = observed_time - start
+        else:
+            start = self.sim_time - TICK_DURATION_SEC
+            duration = TICK_DURATION_SEC
+        expected = self.measured_arrivals.expected_by_gate(start, duration)
+        return {gate: int(self.arrival_model.rng.gen.poisson(count))
+                for gate, count in expected.items() if count > 0}
     
     def _handle_rerouting(self, raw_density: np.ndarray):
         """Reroute agents whose paths intersect critical zones."""
@@ -597,36 +828,51 @@ class SimulationEngine:
             elif not agent.rerouted:
                 agent.color = "#3b82f6"
     
-    def _auto_gate_control(self, raw_density: np.ndarray):
-        """Automatically throttle gates that feed into congested downstream zones."""
-        for gate_state in self.gate_objects:
+    def _auto_gate_control(self, raw_density: np.ndarray) -> List[dict]:
+        """Assess downstream congestion. Apply changes only in the simulation."""
+        density = local_density(raw_density)
+        advisories = []
+        for index, gate_state in enumerate(self.gate_objects):
             # Operator override wins: don't let auto-control undo a manual
             # Throttle/Close on the next tick. Manual "Open" hands control back.
             if str(gate_state.status).startswith("MANUAL_"):
                 continue
-            gx, gy = int(gate_state.position.x), int(gate_state.position.y)
+            gx, gy = gate_state.position.x, gate_state.position.y
+            i_x, i_y = self.venue.gates[index].inward if self.venue is not None else (1.0, 0.0)
             
             # Check density in downstream area (5-cell radius ahead of gate)
             max_downstream_density = 0.0
+            peak_cell = None
             for dx in range(1, 8):
                 for dy in range(-2, 3):
-                    nx, ny = gx + dx, gy + dy
-                    if 0 <= nx < self.width and 0 <= ny < self.height:
-                        max_downstream_density = max(max_downstream_density, raw_density[ny][nx])
+                    nx = round(gx + dx * i_x - dy * i_y)
+                    ny = round(gy + dx * i_y + dy * i_x)
+                    if (0 <= nx < self.width and 0 <= ny < self.height
+                            and self.grid[ny][nx] != CellType.WALL.value
+                            and density[ny, nx] > max_downstream_density):
+                        max_downstream_density = density[ny, nx]
+                        peak_cell = (nx, ny)
             
             # Auto-throttle logic
             if max_downstream_density > 3.5:
-                gate_state.action = GateAction.THROTTLE_FLOW
-                gate_state.target_rate_per_sec = 0.5
-                gate_state.status = "THROTTLED"
+                action, rate, status = GateAction.THROTTLE_FLOW, 0.5, "THROTTLED"
             elif max_downstream_density > 2.0:
-                gate_state.action = GateAction.THROTTLE_FLOW
-                gate_state.target_rate_per_sec = 2.0
-                gate_state.status = "RESTRICTED"
+                action, rate, status = GateAction.THROTTLE_FLOW, 2.0, "RESTRICTED"
             else:
-                gate_state.action = GateAction.OPEN_FULL
-                gate_state.target_rate_per_sec = 3.5
-                gate_state.status = "OPEN"
+                action, rate, status = GateAction.OPEN_FULL, gate_state.throughput_per_sec, "OPEN"
+            with self._observation_lock:
+                if not self.shadow_mode:
+                    gate_state.action = action
+                    gate_state.target_rate_per_sec = rate
+                    gate_state.status = status
+                elif action != GateAction.OPEN_FULL:
+                    advisories.append({
+                        "gate_id": gate_state.gate_id, "action": action.value, "rate": rate,
+                        "downstream_density": round(float(max_downstream_density), 2),
+                        "source": self._source_for_cell(*peak_cell),
+                        "shadow": True,
+                    })
+        return advisories
     
     def _update_signage(self):
         """Update digital signage based on current congestion state."""
@@ -663,17 +909,26 @@ class SimulationEngine:
                 
     def set_sim_speed(self, speed: float):
         """Set simulation speed multiplier."""
-        self.sim_speed = max(0.0, min(10.0, speed))
+        with self._observation_lock:
+            self.sim_speed = 1.0 if self.shadow_mode else max(0.0, min(10.0, speed))
     
-    def actuate_gate(self, gate_id: str, action: str, rate: float = 3.5):
+    def actuate_gate(self, gate_id: str, action: str, rate: float = 3.5) -> bool:
         """Manually control a gate."""
-        for gate in self.gate_objects:
-            if gate.gate_id == gate_id:
-                gate.action = GateAction(action)
-                gate.target_rate_per_sec = rate
-                # Open = give the gate back to auto-control; anything else is a manual hold
-                gate.status = "OPEN" if action == "OPEN_FULL" else "MANUAL_" + action
-                break
+        try:
+            action = GateAction(action)
+        except ValueError:
+            return False
+        with self._observation_lock:
+            if self.shadow_mode or not isfinite(rate) or rate < 0:
+                return False
+            for gate in self.gate_objects:
+                if gate.gate_id == gate_id:
+                    gate.action = action
+                    gate.target_rate_per_sec = rate
+                    # Opening a gate hands control back to the simulation.
+                    gate.status = "OPEN" if action == GateAction.OPEN_FULL else "MANUAL_" + action.value
+                    return True
+        return False
                 
     # ─────────────────────────────────────────────
     # Recommendations, zone names and diverts
@@ -744,7 +999,11 @@ class SimulationEngine:
             pct = int(round(pct * float(p_exceed)))
             pct = max(0, min(95, pct))
 
-            w["p_exceed"] = round(p_exceed, 3)
+            w["p_exceed"] = None if self.shadow_mode else round(p_exceed, 3)
+            w["warning_id"] = f"pileup_{w['cell_x']}_{w['cell_y']}"
+            w["source"] = self._source_for_cell(w["cell_x"], w["cell_y"])
+            w["forecast_source"] = self.forecast_source
+            w["zone_label"] = self.zone_label(w["cell_x"], w["cell_y"])
             w["origin_gate"] = origin.gate_id if origin else None
             w["target_gate"] = target.gate_id if target else None
             w["divert_pct"] = pct
@@ -754,19 +1013,25 @@ class SimulationEngine:
                     context: dict = None) -> bool:
         """Send pct% of new arrivals bound for origin_id to target_id for DIVERT_DURATION_SEC."""
         try:
-            pct = max(1.0, min(100.0, float(pct)))
+            pct = float(pct)
         except (TypeError, ValueError):
             return False
+        if not isfinite(pct):
+            return False
+        pct = max(1.0, min(100.0, pct))
         ids = {g.gate_id for g in self.gate_objects}
         if origin_id not in ids or target_id not in ids or origin_id == target_id:
             return False
 
-        self._diverts[origin_id] = {
-            "target": target_id,
-            "pct": pct,
-            "until": self.sim_time + DIVERT_DURATION_SEC,
-            "source": source,
-        }
+        with self._observation_lock:
+            if self.shadow_mode:
+                return False
+            self._diverts[origin_id] = {
+                "target": target_id,
+                "pct": pct,
+                "until": self.sim_time + DIVERT_DURATION_SEC,
+                "source": source,
+            }
         self.autopilot.clear_pending(origin_id)
 
         by_id = {g.gate_id: g for g in self.gate_objects}
@@ -794,39 +1059,55 @@ class SimulationEngine:
     def _publish_snapshot(self):
         """Build the state and heatmap payloads once, then swap them in."""
         state = self._build_state()
-        heatmap = {
+        heatmap = self._build_heatmap()
+        with self._state_lock:
+            self._state_snapshot = state
+            self._heatmap_snapshot = heatmap
+            self._published_frame = self._applied_frame
+
+    def _build_heatmap(self):
+        return {
             "heatmap": self.density_heatmap,
             "flow_vectors": self.flow_vectors,
             "width": self.width,
             "height": self.height,
+            "observation": self._observation_metadata,
         }
+
+    def _read_snapshot(self):
         with self._state_lock:
-            self._state_snapshot = state
-            self._heatmap_snapshot = heatmap
+            if self._state_snapshot is None:
+                self._state_snapshot = self._build_state()
+                self._heatmap_snapshot = self._build_heatmap()
+            return self._state_snapshot, self._heatmap_snapshot, self._published_frame
+
+    def get_snapshot_pair(self) -> tuple[dict, dict]:
+        """Read state and heatmap from the same tick and apply one freshness check."""
+        state, heatmap, frame = self._read_snapshot()
+        metadata, invalid = self._snapshot_observation(state["observation"], frame)
+        if not invalid and metadata is state["observation"]:
+            return state, heatmap
+        if not invalid:
+            return {**state, "observation": metadata}, {**heatmap, "observation": metadata}
+        unavailable_state = {
+            **state, "observation": metadata, "real_agents": [], "zone_densities": [],
+            "hazard_zones": [], "bottlenecks": [], "alerts": [], "predictions": [],
+            "avg_density": None, "max_density": None, "forecast_warnings": [],
+            "forecast_uncertainty": {"available": False}, "forecast_source": None,
+            "forecast_observation": None, "gate_advisories": [], "active_diverts": [],
+            "autopilot": {**state["autopilot"], "enabled": False, "pending": []},
+        }
+        unavailable_heatmap = {**heatmap, "heatmap": [], "flow_vectors": [], "observation": metadata}
+        return unavailable_state, unavailable_heatmap
 
     def get_state(self) -> dict:
-        """
-        The most recently published state snapshot.
-
-        Returns the dict built at the end of the last tick rather than walking the
-        live agent list, because this is called from the event loop while `update()`
-        runs on an executor thread. If no tick has completed yet, one is built here
-        so a fresh client still gets a valid payload - it can only race with the very
-        first tick, when the crowd is empty and there is nothing to corrupt.
-        """
-        with self._state_lock:
-            snapshot = self._state_snapshot
-        if snapshot is None:
-            snapshot = self._build_state()
-            with self._state_lock:
-                self._state_snapshot = snapshot
-        return snapshot
+        return self.get_snapshot_pair()[0]
 
     def _build_state(self) -> dict:
         total_rerouted = sum(1 for a in self.agents if a.rerouted)
         densities = [zd.density for zd in self.zone_densities] if self.zone_densities else [0.0]
         
-        return SimulationState(
+        state = SimulationState(
             agents=self.agents,
             real_agents=self.real_agents,
             bottlenecks=self.bottlenecks,
@@ -855,28 +1136,70 @@ class SimulationEngine:
                 for o, d in self._diverts.items() if d["until"] > self.sim_time
             ],
         ).model_dump()
-    
-    def combined_density(self) -> np.ndarray:
-        """
-        Raw density in people/m2 from simulated agents plus camera detections.
+        if self.shadow_mode:
+            state["autopilot"] = {**state["autopilot"], "enabled": False, "pending": []}
+        for category in ("zone_densities", "hazard_zones"):
+            for zone in state[category]:
+                zone["source"] = self._source_for_cell(zone["cell_x"], zone["cell_y"])
+        for alert in state["alerts"]:
+            x, y = (int(n) for n in alert["zone_id"].split("_")[1:])
+            alert["source"] = self._source_for_cell(x, y)
+            if self.shadow_mode:
+                alert["message"] = alert["message"].replace(" - rerouting active", "")
+        return {
+            **state,
+            "observation": self._observation_metadata,
+            "forecast_source": self.forecast_source,
+            "forecast_observation": self.forecast_observation,
+            "gate_advisories": self.gate_advisories,
+        }
 
-        The live analyzer scored only `self.agents`, so with vision enabled the
-        dashboard showed a crowd that was half real and half invented, and never the
-        two together. Camera detections are on the same grid and the same units, so
-        they are summed here. Vehicles are excluded: they are not pedestrians and
-        must not contribute to pedestrian density or LoS classification.
-        """
+    def _source_for_cell(self, x, y):
+        if self._coverage is None:
+            return "simulated"
+        neighborhood = self._coverage[max(0, y - 1):y + 2, max(0, x - 1):x + 2]
+        if not neighborhood.any():
+            return "simulated"
+        cells = ((nx, ny) for ny in range(max(0, y - 1), min(self.height, y + 2))
+                 for nx in range(max(0, x - 1), min(self.width, x + 2)))
+        if all(self._coverage[ny, nx] or self.grid[ny][nx] == CellType.WALL.value
+               for nx, ny in cells):
+            return "observed"
+        return "mixed"
+
+    def _snapshot_observation(self, metadata, frame):
+        """Expire published observations even when the simulation worker is busy."""
+        if not self.shadow_mode:
+            return metadata, False
+        with self._observation_lock:
+            current = self._observation
+            coverage = self._observation_coverage
+            available = self._observation_available
+        now = time.monotonic()
+        if frame is not None and self._frame_source(frame) == self._frame_source(current) and frame.coverage == current.coverage:
+            age = frame.age(now)
+            if available and age <= self._observation_max_age:
+                return {**metadata, "age_sec": round(age, 3)}, False
+        current_status = self._observation_status(current, coverage, available, now)
+        if current_status["status"] == "fresh":
+            if (metadata["status"] == "uncalibrated" and metadata["fallback_reason"] == "coverage_empty"
+                    and frame is None and metadata["session_id"] == current.session_id
+                    and metadata["sequence"] == current.sequence):
+                return {**metadata, "age_sec": current_status["age_sec"]}, False
+            current_status["status"] = "unavailable"
+            current_status["fallback_reason"] = "awaiting_observation"
+        return current_status, frame is not None or not metadata["shadow_mode"]
+
+    def combined_density(self, walkable=None) -> np.ndarray:
+        """Replace simulated occupancy inside the fresh, calibrated footprint."""
         field = self.density_analyzer.compute_raw_density(self.agents)
-        if self.real_agents:
+        if self._coverage is not None:
+            field[self._coverage] = 0.0
             for det in self.real_agents:
-                try:
-                    cx, cy = int(det["x"]), int(det["y"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if det.get("class_id") in (2, 3, 5, 7):   # car, motorcycle, bus, truck
-                    continue
-                if 0 <= cx < self.width and 0 <= cy < self.height:
-                    field[cy][cx] += 1.0
+                field[int(det["y"]), int(det["x"])] += 1.0
+        if walkable is None:
+            walkable = np.asarray(self.grid) != CellType.WALL.value
+        field[~walkable] = 0.0
         return field
 
     def _uncertainty_summary(self) -> dict:
@@ -896,16 +1219,4 @@ class SimulationEngine:
         }
 
     def get_heatmap_data(self) -> dict:
-        """The most recently published heatmap payload. See `get_state`."""
-        with self._state_lock:
-            snapshot = self._heatmap_snapshot
-        if snapshot is None:
-            snapshot = {
-                "heatmap": self.density_heatmap,
-                "flow_vectors": self.flow_vectors,
-                "width": self.width,
-                "height": self.height,
-            }
-            with self._state_lock:
-                self._heatmap_snapshot = snapshot
-        return snapshot
+        return self.get_snapshot_pair()[1]

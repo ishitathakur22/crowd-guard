@@ -123,10 +123,9 @@ def test_reference_implementation_parity():
     """
     Agreement with the scalar reference.
 
-    The fast model drops interactions beyond 3 m, where repulsion is ~3e-8 N
-    against desire forces of order 200 N, and it sums with np.add.at rather than
-    sequentially — both move the last bits of a float sum. Parity is therefore
-    asserted relative to the largest force, not exactly.
+    The implementations share the interaction cutoff, but the fast model sums
+    with np.add.at and visits neighbours in a different order. The comparison
+    allows the resulting rounding error relative to the largest force.
     """
     from backend.physics_scalar import SocialForceModel as ReferenceModel
 
@@ -140,7 +139,7 @@ def test_reference_implementation_parity():
     rel = float(np.abs(fast - slow).max()) / scale
     assert rel < 1e-5, (
         f"vectorised forces differ from the reference by {rel:.3e} relative; "
-        f"more than truncation and summation order can explain"
+        f"more than summation order can explain"
     )
 
 

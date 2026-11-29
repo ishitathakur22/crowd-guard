@@ -17,12 +17,9 @@ each force term is one vectorised expression over it. Measured after the rewrite
 
 Truncation
 ----------
-Interactions beyond `INTERACTION_CUTOFF` (3 m) are dropped. At that distance the
-repulsion is A*exp((r_ij - d)/B) ~ 3e-8 N against desire forces of order 200 N —
-five orders of magnitude below the terms it competes with. The scalar version
-effectively includes them because its hash window is wide; that makes exact
-bit-parity impossible without paying its cost, so parity is asserted to 1e-5
-relative against `backend/physics_scalar.py`.
+Both implementations drop interactions beyond `INTERACTION_CUTOFF` (3 m).
+The vectorised summation uses a different order from the scalar reference,
+so parity is checked to relative tolerance rather than bit-for-bit.
 
 Determinism
 -----------
@@ -48,10 +45,8 @@ import numpy as np
 from typing import List, Tuple, Dict
 
 from .models import Agent, Point, AGENT_PROFILES
+from .physics_parameters import DEFAULT_SFM, INTERACTION_CUTOFF, SFMParameters
 from .rng import Rng
-
-#: Interactions further apart than this are dropped. See the module docstring.
-INTERACTION_CUTOFF = 3.0
 
 #: Cell size for the neighbour search. At least the cutoff, so a 3x3 window of
 #: cells always covers the full interaction radius.
@@ -145,15 +140,16 @@ def _build_pairs(xy: np.ndarray, width: float, height: float):
 class SocialForceModel:
     """Vectorised Social Force Model. See the module docstring for provenance."""
 
-    def __init__(self, dt: float = 0.1, tau: float = 0.5,
-                 grid_width: int = 40, grid_height: int = 30, rng: Rng = None):
+    def __init__(self, dt: float = 0.1, tau: float | None = None,
+                 grid_width: int = 40, grid_height: int = 30, rng: Rng = None,
+                 *, parameters: SFMParameters = DEFAULT_SFM):
         self.rng = rng or Rng()
         self.dt = dt
-        self.tau = tau          # Relaxation time
-        self.A = 800.0          # Repulsion strength (tuned down for dt=0.1s stability)
-        self.B = 0.10           # Repulsion range, fitted to a realistic walking speed
-        self.k = 5000.0         # Body compression constant
-        self.kappa = 10000.0    # Sliding friction constant
+        self.tau = parameters.tau if tau is None else tau
+        self.A = parameters.A
+        self.B = parameters.B
+        self.k = parameters.k
+        self.kappa = parameters.kappa
 
         self.grid_width = grid_width
         self.grid_height = grid_height
@@ -286,7 +282,7 @@ class SocialForceModel:
                         (np.cos(angles), np.sin(angles)), axis=1
                     ) * 200.0
 
-                near = (d < 3.0) & (d >= 0.05)
+                near = (d < INTERACTION_CUTOFF) & (d >= 0.05)
                 if near.any():
                     rows, cols = np.nonzero(near)
                     n_ij = diff[rows, cols] / d[rows, cols][:, None]
