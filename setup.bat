@@ -30,8 +30,24 @@ if "%MODE%"=="--simulation-only" (
 )
 
 "%VENV_PY%" -m pip check || exit /b 1
+if "%MODE%"=="--simulation-only" goto done
+
+echo.
+echo YOLO uses CUDA when available. ByteTrack associates tracks on the CPU.
+set "VLM_DEVICE=cuda"
+if "%MODE%"=="--cpu" set "VLM_DEVICE=cpu"
+choice /c YN /m "Install and enable the optional VLM for live scene descriptions"
+if errorlevel 2 goto done
+if not errorlevel 1 goto done
+"%VENV_PY%" scripts\setup_vlm.py --device "%VLM_DEVICE%" || goto vlm_failed
+
+:done
 echo Setup complete. See docs\edge-pilot.md for startup and smoke tests.
 exit /b 0
+
+:vlm_failed
+echo Optional VLM setup failed. Standard edge setup succeeded. 1>&2
+exit /b 1
 
 :bad_venv
 echo The .venv environment could not run Python 3.12 or later. 1>&2
