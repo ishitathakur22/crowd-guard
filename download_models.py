@@ -30,36 +30,11 @@ YOLO_CHECKPOINTS = [
     ("yolov8s.pt", "YOLOv8 Small (vehicles)"),
 ]
 
-VLM_REPO = "ggml-org/SmolVLM2-2.2B-Instruct-GGUF"
-VLM_FILES = [
-    "SmolVLM2-2.2B-Instruct-Q4_K_M.gguf",
-    "mmproj-SmolVLM2-2.2B-Instruct-f16.gguf",
-]
-
-
 def download_yolo():
     for i, (filename, label) in enumerate(YOLO_CHECKPOINTS, start=1):
         print(f"{i}. {label} -> {filename}")
         YOLO(os.path.join(WEIGHTS_DIR, filename))
         print("   done\n")
-
-
-def download_vlm():
-    try:
-        from huggingface_hub import hf_hub_download
-    except ImportError:
-        print("  huggingface-hub not installed; skipping the VLM.")
-        print("  Run: pip install huggingface-hub")
-        return
-
-    for filename in VLM_FILES:
-        dest = os.path.join(WEIGHTS_DIR, filename)
-        if os.path.exists(dest):
-            print(f"  {filename}: already present")
-            continue
-        print(f"  {filename}: downloading from {VLM_REPO}...")
-        hf_hub_download(repo_id=VLM_REPO, filename=filename, local_dir=WEIGHTS_DIR)
-        print(f"  {filename}: done")
 
 
 def main():
@@ -77,14 +52,13 @@ def main():
     download_yolo()
 
     if args.with_vlm:
+        from backend.vision.vlm import download_vlm
+
         print(f"{len(YOLO_CHECKPOINTS) + 1}. SmolVLM2 2.2B Q4_K_M (vision language model)")
         download_vlm()
         print()
 
     print("--- Done ---")
-    if not args.with_vlm:
-        print("VLM weights skipped. Re-run with --with-vlm if you have compiled")
-        print("llama-cpp-python and want scene-description analysis.")
 
 
 if __name__ == "__main__":

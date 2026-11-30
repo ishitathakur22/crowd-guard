@@ -46,16 +46,26 @@ Prepare two JSONL files. One contains calibrated detector output and the other c
 {"timestamp_sec": 0.0, "people": [{"x": 3.5, "y": 2.5, "track_id": 11}]}
 ```
 
-Supply cuts that exactly match detector frame timestamps. Provide independent annotations near each cut for the headcount check and at the requested future horizons for the accuracy check. An explicit empty frame uses `"people": []`. Leave missing annotations out. Reuse the export's camera calibration as the coverage input, or supply the measured polygon as a JSON array of grid points such as `[[0,0],[8,0],[8,5],[0,5]]` for the synthetic layout.
+Supply cuts that exactly match detector frame timestamps. For the headcount and initial congestion checks, provide an independent annotation at each cut or within the timestamp tolerance before it. Provide future annotations at the forecast steps to score the forecasts and keep any intermediate annotations at their original timestamps to measure when congestion first appears. An explicit empty frame uses `"people": []`. Leave missing annotations out. Reuse the export's camera calibration as the coverage input, or supply the measured polygon as a JSON array of grid points such as `[[0,0],[8,0],[8,5],[0,5]]` for the synthetic layout.
 
 ```bash
 python scripts/export_vision.py observations --video held-out.mp4 --calibration calibration.json --out detections.jsonl
 python scripts/eval_venue.py --venue venue.json --camera detections.jsonl --truth annotations.jsonl --coverage calibration.json --reference-label held-out-session --cuts 60 180 --horizons 60 180 300 --out venue-report.json
 ```
 
-Pass `--arrival-profile` and `--gate-counts` to add a gate-by-gate comparison. Forecast inputs use the detector frame at the cut and the configured arrival profile. Check that the arrival profile contains only data available before the evaluation. Persistence carries the cut frame forward. Both predictions use the same future annotations, coverage and density calculation. Reported lead times use sampled annotation times. Partial reference coverage limits the operator advisory scores.
+Pass `--arrival-profile` and `--gate-counts` to add a gate-by-gate comparison. Forecast inputs use the detector frame at the cut and the configured arrival profile. Check that the arrival profile contains only data available before the evaluation. Persistence carries the cut frame forward. Both predictions use the same future annotations, coverage and density calculation.
 
 New detector exports include the camera ID and calibration fingerprint. Reuse that calibration JSON to verify the pairing. The report includes the paired sample count and skill against persistence for each horizon. Positive skill means lower error. A missing score means the reference had no matching samples or the persistence error was zero for the skill calculation.
+
+### Read the congestion warning scores
+
+Use `summary_by_horizon_sec` for density and occupancy errors at the individual forecast times. Use `warning_summary_by_horizon_sec` to review new congestion over the full window from each cut through each horizon. A cell is eligible when the independent cut annotation shows it was below the threshold and its density neighborhood is within the scored area. The warning summary counts observed breaches, matched predictions and misses, and reports the time from the forecast cut to the first available annotation showing a breach in each matched cell.
+
+The evaluator checks every available annotation after the cut through the horizon, so it can catch a brief breach between forecast steps. To count an unmatched prediction as false, every scheduled step needs an annotation at or before that step within the timestamp tolerance. Otherwise the prediction remains unverified. Even windows with all scheduled samples can miss congestion between annotations. A cell can contribute to several cut and horizon combinations, so the counts describe replay samples rather than unique congestion incidents. The pilot can publish warning scores when native annotations are present but none align with a requested snapshot.
+
+Each warning horizon also reports `operator_advisories` for alerts with an ETA within that horizon. At cuts with an initial reference, it counts advisories in the scored area and records which were matched, false, or unverified. It also summarizes lead time and ETA error for matches. `forecast_cells_by_cut` contains the individual advisory outcomes for the longest horizon. An advisory matches the first annotated breach within 4 m of its center. `eta_error_sec` is the predicted time to breach minus the observed lead time. An unmatched advisory is unverified when its walkable area or forecast window lacks sufficient reference coverage.
+
+Camera and warning accuracy require a held-out replay with matching footage, measured calibration, independent spatial annotations, and enough congestion events to evaluate the intended horizons.
 
 ## Fit and review the motion model
 

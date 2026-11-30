@@ -26,6 +26,8 @@ The smoke test starts the ASGI app on an ephemeral loopback port with vision dis
 
 ## Local shadow pilot
 
+For concurrent fixed cameras, configure a registry and run one calibrated publisher per view. [Multi-camera shadow mode](multi-camera.md)
+
 1. Confirm the venue’s permission to process footage and record who can view clips, calibration files, observations, and logs. Set retention and deletion periods for each. Keep actual venue data in approved edge storage outside the checkout. Use a synthetic source to test startup and ingest until this is in place.
 2. Provision the edge profile from the repository root. On Windows run `setup.bat --cuda` or `setup.bat --cpu`. On macOS or Linux run `./setup.sh --vision`, or use `./setup.sh --cuda` on Linux for the CUDA 12.8 profile. Keep a record of the device, resolved dependencies and detector checkpoint hashes. The default edge setup installs the two detectors. VLM experiments require separate provisioning.
 3. Configure the measured floor plan and gate rates with `CROWD_VENUE_LAYOUT` and `CROWD_GATE_ARRIVALS`. Set `CROWDGUARD_CALIBRATION_PATH` to a JSON file in approved local storage. Use the calibration steps below before starting observation.
@@ -53,6 +55,12 @@ Open the local dashboard and record the camera ID, source, resolution, calibrati
 
 If startup reports a missing or incompatible `lap` installation, provision the pinned edge dependencies in the Python environment that runs CrowdGuard. The tracked pipeline checks this dependency before it opens the camera. An external capture adapter with its own tracker can still submit calibrated observations.
 
+After Windows edge setup verifies its dependencies, it asks whether to install live scene descriptions. Press **Y** to install the SmolVLM2 runtime in `.venv`, download about 2 GB of weights, and verify image inference before enabling the feature. The default `--cuda` profile installs the CUDA 12.4 SmolVLM2 runtime. Choose `--cpu` to install its CPU runtime. Press **N** to finish standard setup without changing the VLM installation. Simulation-only setup skips the prompt.
+
+The CUDA worker uses the runtime DLLs supplied by the project's CUDA PyTorch wheel. The machine needs a compatible NVIDIA driver and the Windows Visual C++ runtime. Setup checks the CUDA backend before downloading the SmolVLM2 weights.
+
+SmolVLM2 periodically describes a frame from the live camera on the installed device. The dashboard displays each description with its capture time. The CUDA VLM runs in a separate local process from PyTorch. YOLO uses the first visible CUDA device when available and falls back to CPU when PyTorch cannot see CUDA. ByteTrack associates tracks on CPU. Set `CROWD_VISION_DEVICE` to `cpu` or a CUDA ordinal to override YOLO placement. If setup reports a VLM failure, rerun setup and choose **Y** to retry. To disable a previously enabled installation, remove `weights/.live-vlm` and restart the server.
+
 ## Calibrate a fixed camera
 
 Submit measured floor correspondences to `POST /api/vision/calibration` while capture is stopped. Send the source's `camera_id` and capture `frame_size` as `[width, height]`. Pair at least four `reference_points_img` in pixels with their `reference_points_grid` on the venue's one-metre grid. Set `coverage_polygon_grid` to the visible floor boundary, keeping all vertices inside the declared camera view.
@@ -72,9 +80,11 @@ python scripts/export_vision.py observations --video venue.mp4 --calibration cal
 python scripts/export_vision.py mot --images MOT-sequence/img1 --out tracks.txt
 ```
 
-The observations command exports media timestamps and calibrated person positions for `scripts/eval_venue.py`. The MOT command exports bounding boxes, confidences and IDs for evaluation against annotated sequences. Record precision, recall, MOTA, IDF1 and per-frame latency for the default checkpoint. If those metrics miss the trial's targets, evaluate a larger local checkpoint on the same sequences via `--weights` and record the device and model versions.
+The observations command exports media timestamps and calibrated person positions for `scripts/eval_venue.py`. The MOT command exports bounding boxes, confidences and IDs for scoring against a fully annotated sequence. Record precision, recall, MOTA, IDF1 and per-frame latency for the default checkpoint. If those metrics miss the trial's targets, evaluate a larger local checkpoint on the same sequences via `--weights` and record the device and model versions. [Detection and tracking evaluation guide](vision-evaluation.md)
 
 ## Review and recovery
+
+The Vision Capture panel and `/api/vision/status` report processed frames, failed reads, reconnect attempts and successful reopens, and the age of the last processed frame. Counts accumulate across reconnects and reset for a new capture run or replay clip. Processing p95 uses up to 120 recent observations. For a live camera, the clock starts when OpenCV hands the decoded frame to CrowdGuard and ends when the observation is ready. For paced replay, it starts at the scheduled media time. Measure full camera-to-dashboard latency and hardware frame drops separately during the field test.
 
 | Situation | Operator and engineering check |
 | --- | --- |

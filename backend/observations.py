@@ -1,6 +1,7 @@
-"""Single-camera observation contract shared by ingestion and the engine."""
+"""Per-camera observation contract shared by ingestion and the engine."""
 
 from dataclasses import dataclass
+import json
 from math import isfinite
 
 import numpy as np
@@ -85,3 +86,8 @@ def covered_people(people, coverage):
                 continue
             seen.add(person.track_id)
         yield person
+
+
+def namespaced_track_id(frame: ObservationFrame, track_id: int | str) -> str:
+    """Keep camera-local tracker IDs distinct across cameras and sessions."""
+    return json.dumps((frame.camera_id, frame.session_id, track_id), separators=(",", ":"))

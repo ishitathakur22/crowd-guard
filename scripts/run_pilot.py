@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from bisect import bisect_right
+from importlib.metadata import PackageNotFoundError, version
 import json
 import os
 from pathlib import Path
@@ -11,12 +12,37 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+REPOSITORY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY))
 
 from scripts import eval_venue
 
 
-DEFAULT_WEIGHTS = Path(__file__).resolve().parents[1] / "weights" / "yolov8n.pt"
+DEFAULT_WEIGHTS = REPOSITORY / "weights" / "yolov8n.pt"
+SCORING_SOURCES = (
+    "scripts/run_pilot.py",
+    "scripts/prepare_pilot.py",
+    "scripts/eval_venue.py",
+    "backend/density.py",
+    "backend/ingress.py",
+    "backend/models.py",
+    "backend/observations.py",
+    "backend/pathfinding.py",
+    "backend/physics.py",
+    "backend/physics_parameters.py",
+    "backend/prediction.py",
+    "backend/rng.py",
+    "backend/simulation.py",
+    "backend/venue.py",
+    "backend/vision/aggregator.py",
+    "backend/vision/calibration.py",
+)
+EXPORT_SOURCES = (
+    "scripts/export_vision.py",
+    "backend/vision/model_manager.py",
+    "backend/vision/models.py",
+    "backend/vision/pipeline.py",
+)
 
 
 def select_cuts(camera_frames, requested, tolerance):
@@ -56,6 +82,21 @@ def _publish_report(staging, output):
     staging.rename(output)
 
 
+def _runtime_versions(generated):
+    import cv2
+    import numpy
+    import pydantic
+
+    versions = {"opencv": cv2.__version__, "numpy": numpy.__version__, "pydantic": pydantic.__version__}
+    if generated:
+        for package in ("torch", "torchvision", "ultralytics", "lap"):
+            try:
+                versions[package] = version(package)
+            except PackageNotFoundError:
+                versions[package] = None
+    return versions
+
+
 def run_pilot(manifest, output, *, weights=None, detections=None, keep_detections=False):
     """Score a recorded pilot and publish a complete run to a new directory."""
     from scripts.prepare_pilot import load_pilot_inputs
@@ -66,6 +107,8 @@ def run_pilot(manifest, output, *, weights=None, detections=None, keep_detection
         raise FileExistsError(f"output directory already exists: {output}")
     if detections is not None and weights is not None:
         raise ValueError("select either pre-exported detections or detector weights")
+    source_paths = SCORING_SOURCES + EXPORT_SOURCES if detections is None else SCORING_SOURCES
+    code_fingerprints = {path: eval_venue.fingerprint(REPOSITORY / path) for path in source_paths}
     bundle = load_pilot_inputs(manifest, inspect_video=True)
     fingerprints = {**bundle.fingerprints}
     source_files = {
@@ -121,7 +164,11 @@ def run_pilot(manifest, output, *, weights=None, detections=None, keep_detection
                 [row["forecast_origin_sec"] for row in selected], bundle.horizons, bundle.step,
                 bundle.tolerance, bundle.seed, bundle.arrivals,
             )
-            status = "scored" if any(scored["observations_per_horizon"].values()) else "no_paired_reference"
+            has_snapshot_scores = any(scored["observations_per_horizon"].values())
+            has_warning_scores = any(
+                row["cuts_with_future_reference"] for row in scored["warning_summary_by_horizon_sec"].values()
+            )
+            status = "scored" if has_snapshot_scores or has_warning_scores else "no_paired_reference"
             forecast = {"status": status, **scored}
         gates = eval_venue.score_gate_count_windows(
             frames, bundle.venue, bundle.gate_counts, bundle.max_track_gap,
@@ -131,6 +178,9 @@ def run_pilot(manifest, output, *, weights=None, detections=None, keep_detection
         for name, path in source_files.items():
             if path is not None and eval_venue.fingerprint(path) != fingerprints[name]:
                 raise ValueError(f"{name} changed during replay; run again with stable inputs")
+        for path, digest in code_fingerprints.items():
+            if eval_venue.fingerprint(REPOSITORY / path) != digest:
+                raise ValueError(f"{path} changed during replay; run again with stable source files")
         if keep_detections and detections is not None:
             shutil.copyfile(detections, export_path)
             if eval_venue.fingerprint(export_path) != fingerprints["scored_detections"]:
@@ -142,10 +192,21 @@ def run_pilot(manifest, output, *, weights=None, detections=None, keep_detection
             "format_version": 1,
             "reference_label": bundle.reference_label,
             "inputs_sha256": fingerprints,
+            "implementation": {
+                "source_sha256": code_fingerprints,
+                "runtime_versions": _runtime_versions(detections is None),
+            },
             "calibration": {
                 "camera_id": bundle.calibration.camera_id,
                 "revision": bundle.calibration.revision,
                 "check_rmse_m": bundle.calibration.check_rmse_m,
+                "frame_size": bundle.calibration.frame_size,
+                "coverage_polygon_grid": polygon,
+                "homography_image_to_grid": bundle.calibration.aggregator.homography_matrix.tolist(),
+            },
+            "venue_grid": {
+                "width": bundle.venue.width, "height": bundle.venue.height,
+                "origin_m": bundle.venue.origin_m, "cell_size_m": 1,
             },
             "video": (None if video is None else {
                 "frame_size": video.frame_size, "fps": video.fps, "frame_count": video.frame_count,

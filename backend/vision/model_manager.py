@@ -9,13 +9,33 @@ Handles:
 """
 
 import os
+import re
 import time
 import logging
 import torch
 from typing import Dict, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from functools import cached_property
 
 logger = logging.getLogger("ModelManager")
+
+
+def resolve_device(device: str | None = None) -> str:
+    """Resolve a vision device to CPU or a logical PyTorch CUDA ordinal."""
+    requested = os.environ.get("CROWD_VISION_DEVICE", "auto") if device is None else device
+    requested = requested.strip().lower()
+    if requested == "cpu":
+        return "cpu"
+    if requested == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    match = re.fullmatch(r"cuda(?::([0-9]+))?", requested)
+    if match is None:
+        raise ValueError("Vision device must be auto, cpu, cuda, or cuda:N")
+    index = int(match[1] or 0)
+    count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if index >= count:
+        raise RuntimeError(f"Vision device cuda:{index} requested but PyTorch can use {count} CUDA device(s)")
+    return f"cuda:{index}"
 
 
 @dataclass
@@ -43,36 +63,35 @@ class ModelManager:
 
     def __init__(self):
         self._models: Dict[str, ModelInfo] = {}
-        self._device = "cuda" if torch.cuda.is_available() else "cpu"
-        self._gpu_name = ""
-        self._total_vram_mb = 0.0
 
-        if self._device == "cuda":
-            self._gpu_name = torch.cuda.get_device_name(0)
-            self._total_vram_mb = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 2), 1)
-            logger.info(f"GPU detected: {self._gpu_name} ({self._total_vram_mb} MB VRAM)")
-        else:
-            logger.warning("No CUDA GPU detected. All models will run on CPU.")
-
-    @property
+    @cached_property
     def device(self) -> str:
-        return self._device
+        device = resolve_device()
+        logger.info("Default vision device: %s", device)
+        return device
 
-    def _get_gpu_memory_used_mb(self) -> float:
+    @cached_property
+    def _gpu_info(self) -> tuple[str, float]:
+        if self.device == "cpu":
+            return "", 0.0
+        props = torch.cuda.get_device_properties(self.device)
+        return props.name, round(props.total_memory / (1024 ** 2), 1)
+
+    def _get_gpu_memory_used_mb(self, device: str) -> float:
         """Get current GPU memory usage in MB."""
-        if self._device != "cuda":
+        if device == "cpu":
             return 0.0
-        return round(torch.cuda.memory_allocated(0) / (1024 ** 2), 1)
+        return round(torch.cuda.memory_allocated(device) / (1024 ** 2), 1)
 
-    def _get_gpu_memory_reserved_mb(self) -> float:
+    def _get_gpu_memory_reserved_mb(self, device: str) -> float:
         """Get total GPU memory reserved by PyTorch in MB."""
-        if self._device != "cuda":
+        if device == "cpu":
             return 0.0
-        return round(torch.cuda.memory_reserved(0) / (1024 ** 2), 1)
+        return round(torch.cuda.memory_reserved(device) / (1024 ** 2), 1)
 
-    def register(self, name: str, model_type: str, path: str) -> ModelInfo:
+    def register(self, name: str, model_type: str, path: str, *, device: str | None = None) -> ModelInfo:
         """Register a model for tracking (does NOT load it yet)."""
-        info = ModelInfo(name=name, type=model_type, path=path, device=self._device)
+        info = ModelInfo(name=name, type=model_type, path=path, device=device or self.device)
         self._models[name] = info
         logger.info(f"Registered model: {name} ({model_type}) @ {path}")
         return info
@@ -96,10 +115,10 @@ class ModelManager:
             logger.error(f"Weight file not found for '{name}': {info.path}")
             return False
 
-        vram_before = self._get_gpu_memory_used_mb()
+        vram_before = self._get_gpu_memory_used_mb(info.device)
         start_time = time.time()
 
-        logger.info(f"Loading '{name}' from {info.path} on {self._device}...")
+        logger.info(f"Loading '{name}' from {info.path} on {info.device}...")
 
         try:
             success = loader_fn()
@@ -111,7 +130,7 @@ class ModelManager:
             return False
 
         load_time = round(time.time() - start_time, 2)
-        vram_after = self._get_gpu_memory_used_mb()
+        vram_after = self._get_gpu_memory_used_mb(info.device)
         vram_used = round(vram_after - vram_before, 1)
 
         info.loaded = True
@@ -121,7 +140,7 @@ class ModelManager:
         logger.info(
             f"  ✓ '{name}' loaded in {load_time}s | "
             f"VRAM: +{info.vram_mb} MB | "
-            f"Total GPU: {vram_after} MB / {self._total_vram_mb} MB"
+            f"Total GPU memory used on {info.device}: {vram_after} MB"
         )
 
         return True
@@ -139,7 +158,7 @@ class ModelManager:
         info.vram_mb = 0.0
         logger.info(f"Unloaded model: {name}")
 
-        if self._device == "cuda":
+        if info.device.startswith("cuda:"):
             torch.cuda.empty_cache()
 
     def record_inference(self, name: str, latency_ms: float):
@@ -166,12 +185,14 @@ class ModelManager:
             if info.loaded:
                 total_vram_used += info.vram_mb
 
+        gpu_name, total_vram_mb = self._gpu_info
         return {
-            "gpu_name": self._gpu_name,
-            "gpu_available": self._device == "cuda",
-            "total_vram_mb": self._total_vram_mb,
-            "used_vram_mb": self._get_gpu_memory_used_mb(),
-            "reserved_vram_mb": self._get_gpu_memory_reserved_mb(),
+            "device": self.device,
+            "gpu_name": gpu_name,
+            "gpu_available": self.device.startswith("cuda:"),
+            "total_vram_mb": total_vram_mb,
+            "used_vram_mb": self._get_gpu_memory_used_mb(self.device),
+            "reserved_vram_mb": self._get_gpu_memory_reserved_mb(self.device),
             "models_vram_mb": round(total_vram_used, 1),
             "models": models_status,
         }

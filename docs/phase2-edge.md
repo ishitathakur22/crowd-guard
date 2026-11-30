@@ -12,6 +12,20 @@ Use an absolute interpreter path if `python` resolves to a Windows Store alias. 
 
 The optional timing loads the real CrowdGuard worker, generates a 640×480 blank frame, warms the model once and reports the median and 95th percentile over the requested frames. CUDA timing includes synchronization. Tracking mode verifies the `lap` assignment binary and exercises the ByteTrack path on empty frames. Use approved annotated venue replay to measure detection and tracking accuracy. The check uses existing weights and temporary Ultralytics configuration with automatic installs and online checks disabled.
 
+Pass `--image` with a local person image or `--video` with a local clip to test for positive detections and persistent track IDs. Use `--device cpu` or `--device cuda:0` to compare worker latency on identical inputs. Select explicit CUDA for device acceptance checks even when the app defaults to CPU.
+
+### RTX 4060 laptop smoke test
+
+The same local YOLOv8n checkpoint processed 30 repetitions of the Ultralytics bus image per mode after one warmup frame. Both tracking runs retained IDs across consecutive frames. ByteTrack association ran on CPU in both runs. [Ultralytics sample](https://github.com/ultralytics/yolov8#usage)
+
+| Worker | CPU median / p95 | RTX 4060 median / p95 |
+| --- | ---: | ---: |
+| Person detection | 29.1 / 32.1 ms | 4.8 / 6.1 ms |
+| Person detection with ByteTrack | 30.2 / 33.5 ms | 6.0 / 6.9 ms |
+| Vehicle detection with YOLOv8s | 34.5 / 39.8 ms | 7.3 / 8.2 ms |
+
+The opt-in SmolVLM2 CUDA check returned a description in 2.61 seconds on first use and 0.24 seconds on a warm synthetic image. The combined live capture path ran GPU YOLOv8n, YOLOv8s and SmolVLM2 together, using 3,427 MiB in the repeated-image test. The separate SmolVLM2 worker stayed warm and returned a second description in 0.27 seconds. Measuring accuracy and sustained throughput requires annotated video and the intended camera workload.
+
 | Report result | Pilot follow-up |
 | --- | --- |
 | Project virtual environment is unusable | Run the check with a working Python interpreter and provision the project's pinned dependencies there. |

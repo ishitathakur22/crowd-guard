@@ -14,6 +14,7 @@ import json
 import logging
 from pathlib import Path
 from urllib.parse import urlsplit
+from .models import CellType
 from .observations import ObservationFrame, ObservationPerson
 
 logger = logging.getLogger("CFO")
@@ -26,9 +27,11 @@ CAPTURE_STOP_TIMEOUT_SEC = 3.0
 
 ENABLE_VISION_ENV = os.environ.get("ENABLE_VISION", "1").strip().lower()
 ENABLE_VISION = ENABLE_VISION_ENV not in ("0", "false", "no")
+CAMERA_REGISTRY_PATH = os.environ.get("CROWDGUARD_CAMERA_REGISTRY") if ENABLE_VISION else None
 PILOT_MODE = (
     os.environ.get("CROWDGUARD_PILOT", "").strip().lower() in ("1", "true", "yes")
     or bool(os.environ.get("CROWD_VENUE_LAYOUT"))
+    or bool(CAMERA_REGISTRY_PATH)
 )
 VISION_TOKEN = os.environ.get("CROWDGUARD_VISION_TOKEN")
 
@@ -95,11 +98,18 @@ sim_engine = _build_engine()
 
 # Initialize Vision Pipeline conditionally
 vision_pipeline = None
+camera_registry = None
 latest_vision_update = {}
 vision_lock = asyncio.Lock()
 vision_task = None
 
-if ENABLE_VISION:
+if CAMERA_REGISTRY_PATH:
+    from .vision.registry import CameraRegistry
+
+    camera_registry = CameraRegistry.load(CAMERA_REGISTRY_PATH, (sim_engine.width, sim_engine.height))
+    sim_engine.configure_camera_priority(camera_registry.camera_ids)
+    logger.info("External vision enabled for %d calibrated cameras", len(camera_registry.camera_ids))
+elif ENABLE_VISION:
     try:
         from .vision.pipeline import VisionPipeline
         vision_pipeline = VisionPipeline(
@@ -167,7 +177,7 @@ async def restrict_pilot_access(request: Request, call_next):
 
 
 def _edge_access_required():
-    return PILOT_MODE or vision_pipeline is not None or sim_engine.shadow_mode
+    return PILOT_MODE or vision_pipeline is not None or camera_registry is not None or sim_engine.shadow_mode
 
 
 @app.get("/")
@@ -176,14 +186,20 @@ async def root():
 
 @app.get("/health")
 async def health():
+    vision = vision_pipeline.stream_status if vision_pipeline else "disabled"
+    if camera_registry is not None:
+        vision = "external"
     return {
         "status": "ok",
-        "vision": vision_pipeline.stream_status if vision_pipeline else "disabled",
+        "vision": vision,
     }
 
 @app.get("/api/config")
 async def get_config():
-    return {"vision_enabled": bool(ENABLE_VISION and vision_pipeline is not None)}
+    config = {"vision_enabled": bool(ENABLE_VISION and (vision_pipeline is not None or camera_registry is not None))}
+    if camera_registry is not None:
+        config["vision_mode"] = "external"
+    return config
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # SIMULATION LOOP
@@ -370,7 +386,7 @@ async def broadcast_vision_state():
         if manager.active_connections and latest_vision_update:
             await manager.broadcast({
                 "type": "vision_update",
-                "data": latest_vision_update,
+                "data": {**latest_vision_update, "capture_health": vision_pipeline.capture_health()},
             })
         await asyncio.sleep(0.5)
 
@@ -396,7 +412,7 @@ class VisionIngestionPayload(BaseModel):
 @app.post("/ingest/vision")
 async def ingest_vision_data(payload: VisionIngestionPayload, authorization: str | None = Header(None)):
     """Accept calibrated pedestrian foot positions in local grid coordinates."""
-    if not ENABLE_VISION or vision_pipeline is None:
+    if not ENABLE_VISION or (vision_pipeline is None and camera_registry is None):
         return DISABLED_VISION_MSG
     if not VISION_TOKEN:
         raise HTTPException(status_code=503, detail="External observation ingest is disabled")
@@ -406,7 +422,8 @@ async def ingest_vision_data(payload: VisionIngestionPayload, authorization: str
     async with vision_lock:
         if vision_task is not None and not vision_task.done():
             raise HTTPException(status_code=409, detail="Stop local capture before posting observations")
-        calibration = vision_pipeline.matching_calibration(payload.camera_id, payload.frame_size)
+        source = camera_registry if camera_registry is not None else vision_pipeline
+        calibration = source.matching_calibration(payload.camera_id, payload.frame_size)
         if calibration is None or calibration.revision != payload.calibration_revision:
             raise HTTPException(status_code=409, detail="Camera, resolution and calibration revision must match")
         if any(not calibration.contains(det.x, det.y) for det in payload.detections):
@@ -423,21 +440,36 @@ async def ingest_vision_data(payload: VisionIngestionPayload, authorization: str
                          for det in payload.detections),
             calibration_revision=calibration.revision, coverage=calibration.coverage,
         )
-        if not sim_engine.ingest_observation(frame):
+        ingest = sim_engine.ingest_multi_observation if camera_registry is not None else sim_engine.ingest_observation
+        if not ingest(frame):
             raise HTTPException(status_code=409, detail="Frame was rejected as invalid or out of order")
     return {"status": "success", "processed": len(frame.people)}
 
 
-@app.delete("/ingest/vision/{session_id}")
-async def disconnect_external_vision(session_id: str, authorization: str | None = Header(None)):
+@app.delete("/ingest/vision/{session_id:path}")
+async def disconnect_external_vision(session_id: str, authorization: str | None = Header(None),
+                                     camera_id: str | None = None):
     if not _vision_authorized(authorization):
         raise HTTPException(status_code=401, detail="Valid bearer token required")
-    sim_engine.clear_observation(f"http:{session_id}")
+    async with vision_lock:
+        if camera_registry is not None:
+            if camera_id is None:
+                raise HTTPException(status_code=422, detail="camera_id is required with an external camera registry")
+            if camera_id not in camera_registry.camera_ids:
+                raise HTTPException(status_code=404, detail="Camera is not registered")
+            sim_engine.clear_multi_observation(camera_id, f"http:{session_id}")
+        else:
+            sim_engine.clear_observation(f"http:{session_id}")
     return {"status": "stopped"}
 
 
 class CameraStartRequest(BaseModel):
     camera_id: str = Field(default="webcam:0", min_length=1, max_length=200)
+
+
+def _require_local_vision():
+    if camera_registry is not None:
+        raise HTTPException(status_code=409, detail="This server receives camera streams from external publishers")
 
 
 async def _stop_capture():
@@ -462,6 +494,7 @@ async def _stop_capture():
 async def start_vision_pipeline(request: CameraStartRequest | None = None):
     """Start the real-time AI vision pipeline (webcam)."""
     global vision_task
+    _require_local_vision()
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
     async with vision_lock:
@@ -483,6 +516,7 @@ async def start_vision_pipeline(request: CameraStartRequest | None = None):
 @app.post("/api/vision/stop")
 async def stop_vision_pipeline():
     """Stop the real-time AI vision pipeline."""
+    _require_local_vision()
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
     async with vision_lock:
@@ -497,6 +531,7 @@ class VideoScanRequest(BaseModel):
 @app.post("/api/vision/scan-video")
 async def scan_video(request: VideoScanRequest):
     global vision_task
+    _require_local_vision()
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
     paths = await asyncio.to_thread(vision_pipeline.video_paths, request.paths)
@@ -526,6 +561,9 @@ class CalibrationRequest(BaseModel):
 @app.get("/api/vision/calibration")
 async def get_calibration():
     """Report whether the vision pipeline has a real ground-plane calibration."""
+    if camera_registry is not None:
+        walkable = [[cell != CellType.WALL.value for cell in row] for row in sim_engine.grid]
+        return {"mode": "external", "fusion_ready": True, **camera_registry.coverage_summary(walkable)}
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
     return vision_pipeline.calibration_status()
@@ -539,6 +577,7 @@ async def set_calibration(request: CalibrationRequest):
     Validated before it is applied: if the homography cannot be solved the previous
     calibration is left untouched rather than silently degraded.
     """
+    _require_local_vision()
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
     if len(request.reference_points_img) != len(request.reference_points_grid):
@@ -557,6 +596,18 @@ async def set_calibration(request: CalibrationRequest):
 @app.get("/api/vision/status")
 async def vision_status():
     """Return current vision pipeline status."""
+    if camera_registry is not None:
+        observation = sim_engine.get_state()["observation"]
+        sources = {camera["camera_id"]: camera for camera in observation["cameras"]}
+        return {
+            "mode": "external",
+            "running": observation["active_camera_count"] > 0,
+            "stream_status": observation["status"],
+            "camera_count": observation["camera_count"],
+            "active_camera_count": observation["active_camera_count"],
+            "cameras": [{**camera, "observation": sources[camera["camera_id"]]}
+                        for camera in camera_registry.status()],
+        }
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
     try:
@@ -571,6 +622,7 @@ async def vision_status():
         "fps": vision_pipeline.fps,
         "frame": vision_pipeline.frame_count,
         "total_frames": vision_pipeline.total_frames,
+        "capture_health": vision_pipeline.capture_health(),
         "vlm_analysis": vision_pipeline.last_vlm_analysis,
         "model_manager": mm_status,
     }

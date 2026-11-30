@@ -100,6 +100,21 @@ def test_pilot_generated_export_scores_forecast_and_publishes_only_aggregate(stu
     assert result["detector_export"]["calibration_verified"]
     assert result["detector_export"]["video_verified"]
     assert result["inputs_sha256"]["weights"] == fingerprint(checkpoint)
+    implementation = result["implementation"]
+    for source in ("scripts/eval_venue.py", "backend/prediction.py", "scripts/export_vision.py"):
+        assert implementation["source_sha256"][source] == fingerprint(run_pilot.REPOSITORY / source)
+    assert implementation["runtime_versions"]["numpy"] == np.__version__
+    assert "ultralytics" in implementation["runtime_versions"]
+    assert result["venue_grid"] == {"width": 8, "height": 5, "origin_m": (0, 0), "cell_size_m": 1}
+    projection = np.asarray(result["calibration"]["homography_image_to_grid"])
+    mapped = projection @ [10, 12, 1]
+    assert mapped[:2] / mapped[2] == pytest.approx([1, 1])
+    assert result["calibration"]["coverage_polygon_grid"] == ((0, 0), (8, 0), (8, 5), (0, 5))
+    forecast_protocol = result["spatial_forecast"]["forecast_protocol"]
+    assert forecast_protocol["model"] == "continuum"
+    assert forecast_protocol["integration_step_sec"] == 0.5
+    assert forecast_protocol["snapshot_offsets_sec"] == [1]
+    assert forecast_protocol["future_ingress"] == "disabled"
     assert {p.name for p in result_dir.iterdir()} == {"report.json"}
     assert json.loads((result_dir / "report.json").read_text(encoding="utf-8"))["reference_label"] == (
         "synthetic replay test"
@@ -123,7 +138,45 @@ def test_pilot_provided_frames_support_manual_counts_without_spatial_annotations
     assert result["gate_crossings"][0]["detected"] == 1
     assert result["detector_export"]["source"] == "provided"
     assert result["timing_sec"]["generate_detections"] is None
+    assert "scripts/export_vision.py" not in result["implementation"]["source_sha256"]
+    assert "ultralytics" not in result["implementation"]["runtime_versions"]
     assert (result_dir / "detections.jsonl").read_bytes() == detections.read_bytes()
+
+
+def test_pilot_rejects_source_changes_during_replay(study, tmp_path, monkeypatch):
+    spatial_manifest, _, detections = study
+    prediction_file = run_pilot.REPOSITORY / "backend/prediction.py"
+    prediction_reads = iter((fingerprint(prediction_file), "0" * 64))
+
+    def fingerprint_with_change(path):
+        return next(prediction_reads) if path == prediction_file else fingerprint(path)
+
+    monkeypatch.setattr(run_pilot.eval_venue, "fingerprint", fingerprint_with_change)
+    output = tmp_path / "changed-source"
+    with pytest.raises(ValueError, match="backend/prediction.py changed during replay"):
+        run_pilot.run_pilot(spatial_manifest, output, detections=detections)
+    assert not output.exists()
+
+
+def test_pilot_publishes_warning_scores_without_snapshot_matches(study, tmp_path):
+    manifest_path, _, detections = study
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["cuts"] = [1]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    annotations = manifest_path.parent / manifest["annotations"]
+    annotations.write_text("\n".join(
+        json.dumps({"timestamp_sec": stamp, "people": []}) for stamp in (1, 1.5)
+    ), encoding="utf-8")
+
+    output = tmp_path / "warnings-only"
+    run_pilot.run_pilot(manifest_path, output, detections=detections)
+    report = json.loads((output / "report.json").read_text(encoding="utf-8"))["spatial_forecast"]
+    assert report["status"] == "scored"
+    assert report["observations_per_horizon"] == {"1": 0}
+    warning = report["warning_summary_by_horizon_sec"]["1"]
+    assert warning["cuts_with_future_reference"] == 1
+    assert warning["observed_breach_cells"] == 0
+    assert warning["false_alert_cells"] is None
 
 
 def test_pilot_unverified_preexport_cannot_publish(study, tmp_path):

@@ -7,8 +7,9 @@ import os
 import tempfile
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,11 +20,14 @@ from .aggregator import VisionAggregator
 from .calibration import CameraCalibration
 from .model_manager import model_manager
 from .models import YOLOWorker
+from .vlm import LiveSceneVLM, VLM_ENABLED_FILE
 
 logger = logging.getLogger("VisionPipeline")
 WEIGHTS_DIR = Path(__file__).resolve().parents[2] / "weights"
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
 LIVE_RETRY_SEC = 0.5
+SCENE_DESCRIPTION_INTERVAL_SEC = 15
+CAPTURE_LATENCY_WINDOW = 120
 
 
 class VisionPipeline:
@@ -32,7 +36,8 @@ class VisionPipeline:
     CALIBRATION_FILE = Path(__file__).resolve().parents[1] / "data" / "vision_calibration.json"
 
     def __init__(self, source=0, grid_width=100.0, grid_height=100.0, *,
-                 calibration_path=None, person_weights=None, include_traffic=True):
+                 calibration_path=None, person_weights=None, include_traffic=True,
+                 include_scene_descriptions=True):
         if calibration_path is not None:
             self.CALIBRATION_FILE = Path(calibration_path)
         self.source = source
@@ -62,7 +67,17 @@ class VisionPipeline:
         self.fps = 0.0
         self.frame_count = 0
         self.total_frames = 0
+        self._reset_capture_health()
         self.last_vlm_analysis = None
+        self._scene_model = None
+        try:
+            if include_scene_descriptions and VLM_ENABLED_FILE.is_file():
+                self._scene_model = LiveSceneVLM()
+        except (OSError, ValueError) as exc:
+            logger.warning("Scene descriptions unavailable: %s", exc)
+        self._scene_task = None
+        self._scene_session = None
+        self._next_scene_time = 0.0
         self.load_calibration()
 
     def initialize(self):
@@ -83,7 +98,7 @@ class VisionPipeline:
 
     def load_calibration(self):
         try:
-            data = json.loads(Path(self.CALIBRATION_FILE).read_text(encoding="utf-8"))
+            data = json.loads(Path(self.CALIBRATION_FILE).read_text(encoding="utf-8-sig"))
             if (data.get("grid_width"), data.get("grid_height")) != self.grid_size:
                 return False
         except (OSError, ValueError, AttributeError):
@@ -174,6 +189,33 @@ class VisionPipeline:
     def set_source(self, source):
         self.source = source
 
+    def _reset_capture_health(self, source=None):
+        self._capture_source = source
+        self._processed_frames = 0
+        self._read_failures = 0
+        self._reconnect_attempts = 0
+        self._reconnect_successes = 0
+        self._latest_capture_monotonic = None
+        self._capture_latency_ms = deque(maxlen=CAPTURE_LATENCY_WINDOW)
+
+    def capture_health(self):
+        """Snapshot one local capture or replay, including time since the latest observation."""
+        latest = self._latest_capture_monotonic
+        age = None if latest is None else round(max(0.0, time.monotonic() - latest), 3)
+        samples = sorted(self._capture_latency_ms)
+        p95 = round(samples[ceil(0.95 * len(samples)) - 1], 1) if samples else None
+        return {
+            "source": self._capture_source,
+            "processed_frames": self._processed_frames,
+            "read_failures": self._read_failures,
+            "reconnect_attempts": self._reconnect_attempts,
+            "reconnect_successes": self._reconnect_successes,
+            "latest_frame_age_sec": age,
+            "capture_to_observation_p95_ms": p95,
+            "latency_sample_count": len(samples),
+            "hardware_dropped_frames": None,
+        }
+
     @staticmethod
     async def open_capture(source):
         cap = await asyncio.to_thread(cv2.VideoCapture, source)
@@ -186,18 +228,49 @@ class VisionPipeline:
         self.stream_status = status
         if status != "streaming":
             self.fps = 0.0
+            self.last_vlm_analysis = None
+            self._scene_session = None
             if session_id is not None and self.on_observation_lost is not None:
                 self.on_observation_lost(session_id)
             if self.on_vision_update is not None:
                 self.on_vision_update({
                     "stream_status": status, "mode": self.mode, "fps": 0,
                     "frame": self.frame_count, "total_frames": self.total_frames,
+                    "vlm_analysis": None,
                 })
+
+    def _schedule_scene_description(self, frame, observation):
+        if self._scene_model is None or observation.source != "camera":
+            return
+        if self._scene_session != observation.session_id:
+            self._scene_session = observation.session_id
+            self._next_scene_time = 0.0
+        if observation.received_at < self._next_scene_time:
+            return
+        if self._scene_task is not None and not self._scene_task.done():
+            return
+        self._scene_task = asyncio.create_task(self._describe_scene(frame.copy(), observation))
+
+    async def _describe_scene(self, frame, observation):
+        try:
+            summary = await asyncio.to_thread(self._scene_model.describe, frame)
+        except Exception as exc:
+            if self._scene_session == observation.session_id:
+                self.last_vlm_analysis = None
+                self._next_scene_time = float("inf")
+                logger.warning("Scene descriptions paused for this camera session: %s", exc)
+            return
+        if self._scene_session == observation.session_id and not self._stop_requested.is_set():
+            self._next_scene_time = time.monotonic() + SCENE_DESCRIPTION_INTERVAL_SEC
+            self.last_vlm_analysis = {
+                "summary": summary, "captured_at": observation.captured_at, "camera_id": observation.camera_id,
+            }
 
     async def start(self):
         """Process the configured source. Kept for direct callers."""
         self.prepare()
         replay = isinstance(self.source, (str, os.PathLike)) and Path(self.source).is_file()
+        self._capture_source = "replay" if replay else "camera"
         cap = await self.open_capture(self.source)
         if cap is None:
             self._status("unavailable")
@@ -212,6 +285,7 @@ class VisionPipeline:
         self.mode = "video" if source == "replay" else "live"
         self.frame_count = 0
         self.total_frames = 0
+        self._reset_capture_health(source)
         session_id = uuid4().hex
         previous_media_time = None
         playback_started = time.monotonic()
@@ -235,18 +309,22 @@ class VisionPipeline:
                 ok, frame = await asyncio.to_thread(cap.read)
                 if self._stop_requested.is_set():
                     break
-                if not ok:
+                if not ok or frame is None:
                     if source == "replay":
                         break
+                    self._read_failures += 1
                     self._status("disconnected", session_id)
                     cap.release()
                     cap = None
                     while cap is None and not self._stop_requested.is_set():
                         await asyncio.sleep(LIVE_RETRY_SEC)
                         if not self._stop_requested.is_set():
+                            self._reconnect_attempts += 1
                             cap = await self.open_capture(self.source)
                     self.cap = cap
                     if cap is not None:
+                        self._reconnect_successes += 1
+                        fps_started, fps_frames = time.monotonic(), 0
                         session_id = uuid4().hex
                         self.workers["crowd"].reset_tracking()
                     continue
@@ -320,20 +398,26 @@ class VisionPipeline:
                     people=people, calibration_revision=calibration.revision if calibration else None,
                     coverage=calibration.coverage if calibration else None,
                 )
+                self._processed_frames += 1
+                self._latest_capture_monotonic = capture_monotonic
+                latency_ms = max(0.0, (now - capture_monotonic) * 1000)
+                self._capture_latency_ms.append(latency_ms)
                 if self.on_observation is not None:
                     self.on_observation(observation)
                 if now - fps_started >= 1:
                     self.fps = round(fps_frames / (now - fps_started), 1)
                     fps_started, fps_frames = now, 0
                 self._status("streaming")
+                self._schedule_scene_description(frame, observation)
                 if self.on_vision_update is not None:
                     counts = {name: len(detections) for name, detections in zip(self.workers, results)}
                     self.on_vision_update({
                         "stream_status": "streaming", "mode": self.mode,
-                        "fps": self.fps, "latency_ms": round((now - capture_monotonic) * 1000, 1),
+                        "fps": self.fps, "latency_ms": round(latency_ms, 1),
                         "frame": self.frame_count, "total_frames": self.total_frames,
                         "detections": counts, "total_detections": sum(counts.values()),
                         "model_manager": model_manager.get_status(),
+                        "vlm_analysis": self.last_vlm_analysis,
                     })
 
         except Exception:
@@ -362,6 +446,7 @@ class VisionPipeline:
         for path in paths:
             if self._stop_requested.is_set():
                 break
+            self._reset_capture_health("replay")
             cap = await self.open_capture(str(path))
             if cap is None:
                 self._status("unavailable")
@@ -370,6 +455,7 @@ class VisionPipeline:
 
     def prepare(self):
         self._stop_requested = asyncio.Event()
+        self._reset_capture_health()
 
     def stop(self):
         """Request shutdown; the capture task releases its device after the last read."""

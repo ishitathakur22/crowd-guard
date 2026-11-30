@@ -70,6 +70,7 @@ const avgDensityBadge = document.getElementById('avg-density');
 const connectionDot = document.getElementById('connection-dot');
 const connectionText = document.getElementById('connection-text');
 const observationDetails = document.getElementById('observation-details');
+const observationCameras = document.getElementById('observation-cameras');
 
 const sourceLabels = {
     camera: 'Camera',
@@ -101,10 +102,19 @@ function currentObservation() {
     if (!observationClock || observation.status !== 'fresh') return observation;
 
     const age = observationClock.age + (performance.now() - observationClock.received) / 1000;
-    if (Number.isFinite(observation.max_age_sec) && age > observation.max_age_sec) {
-        return { ...observation, status: 'stale', age_sec: age, coverage: null, observed_count: null, fallback_reason: 'frame_stale' };
+    const displayed = { ...observation, age_sec: age };
+    if (Array.isArray(observation.cameras)) {
+        const elapsed = Math.max(0, age - observation.age_sec);
+        displayed.cameras = observation.cameras.map(camera => {
+            if (camera.status !== 'fresh' || !Number.isFinite(camera.age_sec)) return camera;
+            const cameraAge = camera.age_sec + elapsed;
+            return { ...camera, age_sec: cameraAge, status: cameraAge > observation.max_age_sec ? 'stale' : 'fresh' };
+        });
     }
-    return { ...observation, age_sec: age };
+    if (Number.isFinite(observation.max_age_sec) && age > observation.max_age_sec) {
+        return { ...displayed, status: 'stale', coverage: null, observed_count: null, fallback_reason: 'frame_stale' };
+    }
+    return displayed;
 }
 
 function observationHasExpired(observation) {
@@ -113,6 +123,7 @@ function observationHasExpired(observation) {
 
 function updateObservationUI(observation) {
     const status = observation.status;
+    const cameras = observation.cameras || [];
     const source = sourceLabels[observation.source] || 'Observation';
     const fallback = {
         awaiting_dashboard: 'Waiting for dashboard data.',
@@ -138,7 +149,8 @@ function updateObservationUI(observation) {
     }
 
     const labels = {
-        fresh: observation.source === 'camera' ? 'Camera live' : source,
+        fresh: cameras.length ? `${observation.active_camera_count}/${cameras.length} cameras live`
+            : observation.source === 'camera' ? 'Camera live' : source,
         stale: 'Stale',
         unavailable: 'Unavailable',
         uncalibrated: 'Uncalibrated',
@@ -149,6 +161,22 @@ function updateObservationUI(observation) {
         visionStatus.dataset.observationStatus = status;
     }
     observationDetails.textContent = details;
+    observationCameras.hidden = !cameras.length;
+    observationCameras.replaceChildren(...cameras.map(camera => {
+        const row = document.createElement('li');
+        row.dataset.status = camera.status;
+        const name = document.createElement('span');
+        const state = document.createElement('span');
+        name.textContent = camera.camera_id;
+        const stateLabel = {
+            fresh: 'Live', stale: 'Stale', unavailable: camera.session_id ? 'Unavailable' : 'Waiting',
+            uncalibrated: 'Uncalibrated',
+        }[camera.status] || 'Unavailable';
+        state.textContent = Number.isFinite(camera.age_sec) && ['fresh', 'stale'].includes(camera.status)
+            ? `${stateLabel} · ${camera.age_sec.toFixed(1)} s` : stateLabel;
+        row.append(name, state);
+        return row;
+    }));
     displayedObservationStatus = status;
 }
 
@@ -524,6 +552,22 @@ function drawObservationLayer(context, coverage, size, showPeople) {
         context.beginPath();
         context.arc(person.x * size, person.y * size, size > 4 ? 4.5 : 1.5, 0, Math.PI * 2);
         context.fill();
+        if (size > 4 && layers.labels && person.camera_id && person.track_id != null) {
+            context.save();
+            context.font = '600 9px Inter, sans-serif';
+            context.textAlign = 'center';
+            context.textBaseline = 'bottom';
+            context.strokeStyle = '#0b1120';
+            context.lineWidth = 2;
+            const maxWidth = context.canvas.width - 4;
+            const halfWidth = Math.min(context.measureText(person.track_id).width, maxWidth) / 2;
+            const x = Math.max(halfWidth + 2, Math.min(person.x * size, context.canvas.width - halfWidth - 2));
+            const markerY = person.y * size;
+            const y = markerY < 18 ? Math.min(markerY + 16, context.canvas.height - 2) : markerY - 6;
+            context.strokeText(person.track_id, x, y, maxWidth);
+            context.fillText(person.track_id, x, y, maxWidth);
+            context.restore();
+        }
     }
 }
 
@@ -1442,6 +1486,30 @@ function updateVisionDashboard(data) {
     if (latencyEl) latencyEl.textContent = (data.latency_ms || 0) + 'ms';
     if (modeEl) modeEl.textContent = data.stream_status || data.mode || 'idle';
 
+    const healthEl = document.getElementById('vision-capture-health');
+    const health = data.capture_health;
+    if (healthEl) {
+        healthEl.hidden = !health?.source;
+        if (health?.source) {
+            document.getElementById('vision-frame-age').textContent = Number.isFinite(health.latest_frame_age_sec)
+                ? `${health.latest_frame_age_sec.toFixed(1)} s ago` : '—';
+            document.getElementById('vision-processing-p95').textContent = Number.isFinite(health.capture_to_observation_p95_ms)
+                ? `${health.capture_to_observation_p95_ms.toFixed(1)} ms` : '—';
+            document.getElementById('vision-processed-count').textContent = health.processed_frames;
+            document.getElementById('vision-read-failures').textContent = health.read_failures;
+            document.getElementById('vision-reconnects').textContent = `${health.reconnect_successes} / ${health.reconnect_attempts}`;
+        }
+    }
+
+    const sceneEl = document.getElementById('vision-scene-description');
+    const scene = data.vlm_analysis;
+    if (sceneEl) {
+        sceneEl.hidden = !scene?.summary;
+        sceneEl.textContent = scene?.summary
+            ? `Scene description (${new Date(scene.captured_at * 1000).toLocaleTimeString()}) ${scene.summary}`
+            : '';
+    }
+
     const detEl = document.getElementById('vision-detections');
     if (detEl && data.detections) {
         let html = '';
@@ -1486,14 +1554,14 @@ function updateVisionDashboard(data) {
             const barEl = document.getElementById('vram-bar');
 
             if (mm.gpu_available) {
-                spanEl.textContent = `VRAM: ${mm.used_vram_mb}MB / ${mm.total_vram_mb}MB`;
+                spanEl.textContent = `YOLO VRAM: ${mm.used_vram_mb}MB / ${mm.total_vram_mb}MB`;
                 const pct = Math.min(100, Math.round((mm.used_vram_mb / mm.total_vram_mb) * 100));
                 if (barEl) {
                     barEl.style.width = pct + '%';
                     barEl.style.backgroundColor = pct > 90 ? 'var(--los-critical)' : pct > 75 ? 'var(--los-d)' : 'var(--accent-purple)';
                 }
             } else {
-                spanEl.textContent = 'CPU Mode (No GPU)';
+                spanEl.textContent = 'YOLO device: CPU';
                 if (barEl) barEl.style.width = '0%';
             }
         }
@@ -1616,7 +1684,7 @@ async function checkConfig() {
         const res = await fetch('/api/config');
         if (res.ok) {
             const cfg = await res.json();
-            if (cfg.vision_enabled === false) {
+            if (cfg.vision_enabled === false || cfg.vision_mode === 'external') {
                 const pVision = document.getElementById('panel-vision');
                 const pDetections = document.getElementById('panel-detections');
                 if (pVision) pVision.style.display = 'none';

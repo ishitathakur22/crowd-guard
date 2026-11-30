@@ -183,6 +183,14 @@
                 </div>
 
                 <p class="panel-detail" id="vision-command-status" role="status"></p>
+                <p class="panel-detail" id="vision-scene-description" hidden></p>
+                <dl class="capture-health" id="vision-capture-health" hidden>
+                    <dt>Last processed frame</dt><dd id="vision-frame-age">—</dd>
+                    <dt>Processing p95</dt><dd id="vision-processing-p95">—</dd>
+                    <dt>Frames processed</dt><dd id="vision-processed-count">0</dd>
+                    <dt>Read failures</dt><dd id="vision-read-failures">0</dd>
+                    <dt>Reconnects / attempts</dt><dd id="vision-reconnects">0 / 0</dd>
+                </dl>
                 <div id="vision-model-status"
                     style="margin-top:8px; padding:4px 0; font-size:0.68rem; color:var(--text-dim); line-height:1.6;">
                     <span style="color:#64748b;">○ crowd</span>
@@ -309,6 +317,7 @@
                     <span class="panel-badge" id="vision-status" role="status">Unavailable</span>
                 </div>
                 <p class="panel-detail" id="observation-details">Waiting for dashboard data.</p>
+                <ul class="observation-cameras" id="observation-cameras" aria-label="Registered camera status" hidden></ul>
             </section>
 
             <!-- ━━━ RECOMMENDED ACTIONS ━━━ -->

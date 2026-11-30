@@ -1398,6 +1398,47 @@ input[type="range"]::-webkit-slider-thumb:hover {
     display: none;
 }
 
+.capture-health:not([hidden]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 8px;
+    margin: 8px 0;
+    padding: 6px 8px;
+    border: var(--glass-border);
+    border-radius: 6px;
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-size: 0.68rem;
+}
+
+.capture-health dd {
+    margin: 0;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.observation-cameras {
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+}
+
+.observation-cameras li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 4px 0;
+    border-top: var(--glass-border);
+    overflow-wrap: anywhere;
+}
+
+.observation-cameras li[data-status="fresh"] span:last-child {
+    color: var(--accent-cyan);
+}
+
 #vision-status[data-observation-status="fresh"] {
     color: #5eead4;
     background: rgba(45, 212, 191, 0.1);

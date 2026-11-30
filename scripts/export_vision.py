@@ -60,7 +60,7 @@ async def export_observations(video, calibration_path, weights, output):
         pipeline.executor.shutdown()
 
 
-def export_mot(images, weights, output):
+def export_mot(images, weights, output, *, detect_only=False):
     frames = sorted(
         (int(path.stem), path) for path in images.iterdir()
         if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"} and path.stem.isdigit()
@@ -68,8 +68,10 @@ def export_mot(images, weights, output):
     numbers = [number for number, _ in frames]
     if not numbers or numbers[0] < 1 or len(set(numbers)) != len(numbers):
         raise ValueError("Provide a MOTChallenge img1 directory with unique 1-based frame numbers")
+    if detect_only and any(number != index for index, number in enumerate(numbers, start=1)):
+        raise ValueError("A detection export for scoring needs consecutive image numbers starting at 1")
 
-    worker = YOLOWorker(str(weights), "mot_export", classes=[0], track=True)
+    worker = YOLOWorker(str(weights), "mot_export", classes=[0], track=not detect_only)
     if not worker.load():
         raise RuntimeError(worker.load_error or f"Could not load the local person detector at {weights}")
     tracks = {}
@@ -80,7 +82,9 @@ def export_mot(images, weights, output):
             raise ValueError(f"Image could not be read: {path}")
         for detection in worker.predict(image):
             track = detection.get("track_id")
-            if track in tracks:
+            if detect_only:
+                identity = -1
+            elif track in tracks:
                 identity = tracks[track]
             else:
                 identity, next_id = next_id, next_id + 1
@@ -99,8 +103,9 @@ def main():
     observations = commands.add_parser("observations", help="export metre-grid JSONL for eval_venue.py")
     observations.add_argument("--video", type=Path, required=True)
     observations.add_argument("--calibration", type=Path, required=True)
-    mot = commands.add_parser("mot", help="export pixel-space tracking rows for TrackEval")
+    mot = commands.add_parser("mot", help="export pixel-space person boxes")
     mot.add_argument("--images", type=Path, required=True)
+    mot.add_argument("--detect-only", action="store_true", help="export raw person detections without tracking")
     for command in (observations, mot):
         command.add_argument("--weights", type=Path, default=WEIGHTS_DIR / "yolov8n.pt")
         command.add_argument("--out", type=Path, required=True)
@@ -117,7 +122,7 @@ def main():
             if args.command == "observations":
                 asyncio.run(export_observations(args.video, args.calibration, args.weights, output))
             else:
-                export_mot(args.images, args.weights, output)
+                export_mot(args.images, args.weights, output, detect_only=args.detect_only)
         temporary.replace(args.out)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"{exc}\n")

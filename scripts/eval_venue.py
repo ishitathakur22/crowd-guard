@@ -22,6 +22,9 @@ from backend.simulation import SimulationEngine
 from backend.venue import VenueLayout
 
 
+ADVISORY_MATCH_RADIUS_M = 4
+
+
 def fingerprint(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
@@ -273,7 +276,7 @@ def summarize_horizon(entries):
     return summary
 
 
-def score_advisories(warnings, neighborhood, first_breach, fully_sampled):
+def score_advisories(warnings, neighborhood, first_breach, fully_sampled, *, walkable=None):
     """Score the advisories actually shown to operators at a forecast cut."""
     y, x = np.indices(neighborhood.shape)
     entries = []
@@ -281,16 +284,52 @@ def score_advisories(warnings, neighborhood, first_breach, fully_sampled):
         wx, wy = warning["cell_x"], warning["cell_y"]
         if warning["eta_sec"] <= 0 or not neighborhood[wy, wx]:
             continue
-        nearby = (x - wx) ** 2 + (y - wy) ** 2 <= 4 ** 2
-        first = float(first_breach[nearby].min())
+        nearby = (x - wx) ** 2 + (y - wy) ** 2 <= ADVISORY_MATCH_RADIUS_M ** 2
+        first = float(first_breach[nearby & neighborhood].min())
+        observed_area = walkable is None or not np.any(nearby & walkable & ~neighborhood)
         entries.append({
             "warning_id": warning["warning_id"],
             "forecast_eta_sec": warning["eta_sec"],
             "outcome": ("matched" if isfinite(first) else
-                        "false_alert" if fully_sampled else "insufficient_reference"),
+                        "false_alert" if fully_sampled and observed_area else "insufficient_reference"),
             "lead_time_sec": first if isfinite(first) else None,
+            "eta_error_sec": warning["eta_sec"] - first if isfinite(first) else None,
         })
     return entries
+
+
+def summarize_seconds(values):
+    if not values:
+        return None
+    return {"min": min(values), "median": float(np.median(values)), "max": max(values)}
+
+
+def summarize_warnings(entries, requested_cuts):
+    with_future = [row for row in entries if row["native_future_samples"]]
+    complete = [row for row in entries if row["false_alert_cells"] is not None]
+    lead_times = [lead for row in entries for lead in row["lead_times_sec"]]
+    advisories = [advisory for row in entries for advisory in row["operator_advisories"]]
+    matched_advisories = [advisory for advisory in advisories if advisory["outcome"] == "matched"]
+    return {
+        "requested_cuts": requested_cuts,
+        "cuts_with_initial_reference": len(entries),
+        "cuts_with_future_reference": len(with_future),
+        "fully_sampled_cuts": len(complete),
+        "observed_breach_cells": sum(row["observed_breach_cells"] for row in with_future) if with_future else None,
+        "true_alert_cells": len(lead_times) if with_future else None,
+        "missed_alert_cells": sum(row["missed_cells"] for row in with_future) if with_future else None,
+        "false_alert_cells": sum(row["false_alert_cells"] for row in complete) if complete else None,
+        "unverified_alert_cells": sum(row["unverified_alert_cells"] for row in entries) if entries else None,
+        "lead_time_sec": summarize_seconds(lead_times),
+        "operator_advisories": {
+            "issued": len(advisories),
+            "matched": len(matched_advisories),
+            "false_alerts": sum(row["outcome"] == "false_alert" for row in advisories),
+            "unverified": sum(row["outcome"] == "insufficient_reference" for row in advisories),
+            "lead_time_sec": summarize_seconds([row["lead_time_sec"] for row in matched_advisories]),
+            "eta_error_sec": summarize_seconds([row["eta_error_sec"] for row in matched_advisories]),
+        },
+    }
 
 
 def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
@@ -301,23 +340,44 @@ def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
     coverage &= walkable
     if not neighborhood.any():
         raise ValueError("coverage needs a complete walkable scoring neighborhood")
+    # In-bounds walls and the zero padding beyond the grid supply known density.
+    # An uncovered walkable neighbor is the part that makes a warning unscorable.
+    warning_neighborhood = coverage & (local_density(walkable & ~coverage) == 0)
     truth_times = sorted(truth_frames)
-    camera_times = sorted(camera_frames)
+    longest_horizon = max(horizons)
+    forecast_steps = range(step, longest_horizon + 1, step)
     results = {str(horizon): [] for horizon in horizons}
+    warning_windows = {str(horizon): [] for horizon in horizons}
     warning_results = []
     headcounts = []
+    forecast_protocol = None
     for idx, cut in enumerate(cuts):
-        if nearest_timestamp(camera_times, cut, 0) is None:
+        if cut not in camera_frames:
             raise ValueError(f"cut {cut} must identify an exact camera timestamp")
         current = camera_frames[cut]
-        annotation_time = nearest_timestamp(truth_times, cut, tolerance)
-        actual_current = truth_frames[annotation_time] if annotation_time is not None else None
+        first_future = bisect_right(truth_times, cut)
+        annotation_time = truth_times[first_future - 1] if first_future else None
+        if annotation_time is not None and annotation_time < cut - tolerance:
+            annotation_time = None
         engine = SimulationEngine(venue=venue, shadow_mode=True, measured_arrivals=arrivals, seed=seed)
         engine.auto_ingress = False
         engine.prediction_interval = 1
         engine.prediction_engine.snapshot_interval_sec = step
-        engine.prediction_engine.horizon_minutes = (max(horizons) + 0.01) / 60
-        engine.prediction_engine.max_snapshots = max(horizons) // step
+        engine.prediction_engine.horizon_minutes = (longest_horizon + 0.01) / 60
+        engine.prediction_engine.max_snapshots = len(forecast_steps)
+        if forecast_protocol is None:
+            prediction = engine.prediction_engine
+            forecast_protocol = {
+                "model": prediction.spatial_model,
+                "integration_step_sec": prediction.sim_dt,
+                "snapshot_step_sec": prediction.snapshot_interval_sec,
+                "snapshot_offsets_sec": list(forecast_steps),
+                "ensemble_replicates": prediction.ensemble_replicates,
+                "shadow_mode": engine.shadow_mode,
+                "initial_density": "calibrated_detector_frame",
+                "persistence_baseline": "same_detector_frame_at_every_horizon",
+                "future_ingress": "measured_gate_profile" if arrivals is not None else "disabled",
+            }
         accepted = engine.ingest_observation(ObservationFrame(
             "replay", "evaluation", f"cut-{idx}", 0, cut, time.monotonic(), current,
             calibration_revision="evaluation-v1", coverage=polygon,
@@ -326,10 +386,10 @@ def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
             raise ValueError(f"the engine rejected replay cut {cut}")
         engine.update()
         forecast = dict(engine.prediction_engine.last_forecast_grids)
-        if not forecast:
-            raise ValueError(f"no forecast produced for calibrated replay cut {cut}")
+        if any(horizon not in forecast for horizon in forecast_steps):
+            raise ValueError(f"incomplete forecast produced for calibrated replay cut {cut}")
         seed_grid = count_grid(current, coverage)
-        current_truth = None if actual_current is None else count_grid(actual_current, coverage)
+        current_truth = None if annotation_time is None else count_grid(truth_frames[annotation_time], coverage)
         headcount_error = (None if current_truth is None else
                            int(abs(current_truth.sum() - seed_grid.sum())))
         if current_truth is not None:
@@ -338,22 +398,11 @@ def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
                 "camera_people": int(seed_grid.sum()), "annotated_people": int(current_truth.sum()),
                 "absolute_error_people": headcount_error,
             })
-        first_breach = np.full(coverage.shape, np.inf)
-        issued = np.zeros(coverage.shape, dtype=bool)
-        initially_clear = (local_density(current_truth) < PILEUP_DENSITY
-                           if current_truth is not None else np.zeros_like(coverage))
-        matched = 0
-        for horizon in sorted(forecast):
-            issued |= neighborhood & initially_clear & (local_density(forecast[horizon]) >= PILEUP_DENSITY)
+        for horizon in horizons:
             at = nearest_timestamp(truth_times, cut + horizon, tolerance)
             if at is None:
                 continue
-            matched += 1
             reference = count_grid(truth_frames[at], coverage)
-            actual_breach = neighborhood & initially_clear & (local_density(reference) >= PILEUP_DENSITY)
-            first_breach[actual_breach] = np.minimum(first_breach[actual_breach], at - cut)
-            if horizon not in horizons:
-                continue
             report = {
                 "cut_sec": cut,
                 "annotation_sec": at,
@@ -361,37 +410,68 @@ def evaluate(venue, camera_frames, truth_frames, polygon, cuts, horizons, step,
                 "model": _score(forecast[horizon], reference, current_truth, coverage, neighborhood),
                 "persistence": _score(seed_grid, reference, current_truth, coverage, neighborhood),
             }
-            results[str(int(horizon))].append(report)
-        if current_truth is not None and matched:
+            results[str(horizon)].append(report)
+
+        if current_truth is None:
+            continue
+        initially_clear = warning_neighborhood & (local_density(current_truth) < PILEUP_DENSITY)
+        first_breach = np.full(coverage.shape, np.inf)
+        issued = np.zeros(coverage.shape, dtype=bool)
+        next_reference = first_future
+        matched = 0
+        for requested, horizon in enumerate(forecast_steps, start=1):
+            end = cut + horizon
+            after_end = bisect_right(truth_times, end, lo=next_reference)
+            for stamp in truth_times[next_reference:after_end]:
+                reference = count_grid(truth_frames[stamp], coverage)
+                newly = initially_clear & np.isinf(first_breach) & (local_density(reference) >= PILEUP_DENSITY)
+                first_breach[newly] = stamp - cut
+            matched += int(after_end > next_reference and truth_times[after_end - 1] >= end - tolerance)
+            next_reference = after_end
+            issued |= initially_clear & (local_density(forecast[horizon]) >= PILEUP_DENSITY)
+            key = str(horizon)
+            if key not in warning_windows:
+                continue
             occurred = np.isfinite(first_breach)
-            fully_sampled = matched == len(forecast)
+            fully_sampled = matched == requested
             unmatched = int((issued & ~occurred).sum())
-            warning_results.append({
+            window = {
                 "cut_sec": cut,
                 "matched_future_samples": matched,
-                "requested_future_samples": len(forecast),
+                "requested_future_samples": requested,
+                "native_future_samples": after_end - first_future,
                 "observed_breach_cells": int(occurred.sum()),
                 "missed_cells": int((occurred & ~issued).sum()),
                 "false_alert_cells": unmatched if fully_sampled else None,
                 "unverified_alert_cells": 0 if fully_sampled else unmatched,
                 "lead_times_sec": first_breach[occurred & issued].tolist(),
                 "operator_advisories": score_advisories(
-                    engine.forecast_warnings, neighborhood, first_breach, fully_sampled
+                    (warning for warning in engine.forecast_warnings if warning["eta_sec"] <= horizon),
+                    warning_neighborhood, first_breach, fully_sampled, walkable=walkable,
                 ),
-            })
+            }
+            warning_windows[key].append(window)
+        longest_window = warning_windows[str(longest_horizon)][-1]
+        if longest_window["native_future_samples"]:
+            warning_results.append(longest_window)
     return {
         "seed": seed,
+        "forecast_protocol": forecast_protocol,
         "observed_cells": int(coverage.sum()),
         "scored_neighborhoods": int(neighborhood.sum()),
+        "warning_scored_neighborhoods": int(warning_neighborhood.sum()),
         "threshold_people_m2": PILEUP_DENSITY,
         "requested_cuts": len(cuts),
         "headcounts_at_cuts": headcounts,
         "observations_per_horizon": {key: len(entries) for key, entries in results.items()},
         "summary_by_horizon_sec": {key: summarize_horizon(entries) for key, entries in results.items()},
         "by_horizon_sec": results,
+        "warning_summary_by_horizon_sec": {
+            key: summarize_warnings(entries, len(cuts)) for key, entries in warning_windows.items()
+        },
         "forecast_cells_by_cut": warning_results,
-        "lead_time_basis": "seconds from the cut to the first annotated breach at a forecast sample",
-        "advisory_match_radius_m": 4,
+        "lead_time_basis": "seconds from the cut to the first annotated breach within the horizon",
+        "advisory_match_radius_m": ADVISORY_MATCH_RADIUS_M,
     }
 
 

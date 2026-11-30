@@ -1,0 +1,128 @@
+"""Load the priority-ordered calibrations for registry-based camera ingestion."""
+
+import json
+from itertools import combinations
+from pathlib import Path
+
+import numpy as np
+
+from ..observations import rasterize_coverage
+from .calibration import CameraCalibration
+
+
+def _read_object(path: Path, label: str) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Could not read {label} {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} {path} must contain a JSON object")
+    return data
+
+
+class CameraRegistry:
+    """Calibrated cameras for a single venue grid, ordered by overlap priority."""
+
+    def __init__(self, calibrations: dict[str, CameraCalibration]):
+        self._calibrations = dict(calibrations)
+
+    @classmethod
+    def load(cls, path: str | Path, grid_size: tuple[int, int]) -> "CameraRegistry":
+        path = Path(path)
+        data = _read_object(path, "camera registry")
+        paths = data.get("cameras")
+        if (not isinstance(paths, list) or not paths
+                or any(not isinstance(name, str) or not name.strip() for name in paths)):
+            raise ValueError(f"Camera registry {path} needs a nonempty cameras list of calibration paths")
+
+        calibrations = {}
+        for name in paths:
+            calibration_path = path.parent / name
+            calibration_data = _read_object(calibration_path, "camera calibration")
+            if (calibration_data.get("grid_width"), calibration_data.get("grid_height")) != grid_size:
+                raise ValueError(f"Camera calibration {calibration_path} grid dimensions must match the venue")
+            try:
+                calibration = CameraCalibration.from_data(calibration_data, grid_size)
+            except OverflowError as exc:
+                raise ValueError(f"Invalid camera calibration {calibration_path}: coordinate out of range") from exc
+            if calibration is None:
+                raise ValueError(f"Invalid camera calibration {calibration_path}: check the camera ID, "
+                                 "frame size, measured points, and coverage polygon")
+            if len(calibration.camera_id) > 200:
+                raise ValueError(f"Camera ID in {calibration_path} must be at most 200 characters")
+            if calibration.camera_id in calibrations:
+                raise ValueError(f"Duplicate camera ID {calibration.camera_id!r} in registry {path}")
+            calibrations[calibration.camera_id] = calibration
+        return cls(calibrations)
+
+    @property
+    def camera_ids(self) -> tuple[str, ...]:
+        return tuple(self._calibrations)
+
+    def matching_calibration(self, camera_id: str, frame_size: tuple[int, int]) -> CameraCalibration | None:
+        calibration = self._calibrations.get(camera_id)
+        if calibration is not None and calibration.frame_size == frame_size:
+            return calibration
+        return None
+
+    def status(self) -> list[dict]:
+        return [
+            {
+                "camera_id": calibration.camera_id,
+                "priority": priority,
+                "frame_size": calibration.frame_size,
+                "calibration_revision": calibration.revision,
+                "coverage_polygon_grid": calibration.coverage,
+                "check_rmse_m": calibration.check_rmse_m,
+            }
+            for priority, calibration in enumerate(self._calibrations.values(), start=1)
+        ]
+
+    def coverage_summary(self, walkable) -> dict:
+        """Describe overlap and shared walkable edges on the calibrated venue grid."""
+        mask = np.asarray(walkable)
+        grid_shapes = {
+            (camera.aggregator.grid_height, camera.aggregator.grid_width)
+            for camera in self._calibrations.values()
+        }
+        if mask.ndim != 2 or mask.dtype != np.bool_ or grid_shapes != {mask.shape}:
+            raise ValueError("Walkable mask must be a boolean array matching the calibrated venue grid")
+
+        height, width = mask.shape
+        views = {
+            camera_id: rasterize_coverage(camera.coverage, width, height) & mask
+            for camera_id, camera in self._calibrations.items()
+        }
+        counts = np.zeros(mask.shape, dtype=np.intp)
+        for view in views.values():
+            counts += view
+
+        pairs = []
+        for (camera_a, first), (camera_b, second) in combinations(views.items(), 2):
+            overlap = int(np.count_nonzero(first & second))
+            adjacent = not overlap and (
+                np.any(first[1:] & second[:-1]) or np.any(first[:-1] & second[1:])
+                or np.any(first[:, 1:] & second[:, :-1]) or np.any(first[:, :-1] & second[:, 1:])
+            )
+            pairs.append({
+                "camera_a": camera_a,
+                "camera_b": camera_b,
+                "overlap_walkable_cells": overlap,
+                "relationship": "overlap" if overlap else "adjacent" if adjacent else "disjoint",
+            })
+
+        walkable_cells = int(np.count_nonzero(mask))
+        covered_cells = int(np.count_nonzero(counts))
+        return {
+            "grid_width": width,
+            "grid_height": height,
+            "walkable_cells": walkable_cells,
+            "covered_walkable_cells": covered_cells,
+            "uncovered_walkable_cells": walkable_cells - covered_cells,
+            "overlap_walkable_cells": int(np.count_nonzero(counts > 1)),
+            "cameras": [
+                {**status, "covered_walkable_cells": int(np.count_nonzero(views[status["camera_id"]]))}
+                for status in self.status()
+            ],
+            "pairs": pairs,
+        }

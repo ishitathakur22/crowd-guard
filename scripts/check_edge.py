@@ -1,14 +1,16 @@
-"""Inspect the local edge runtime and optionally time inference on generated frames."""
+"""Inspect the local edge runtime and optionally verify inference on local frames."""
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import csv
 from hashlib import file_digest
 from importlib import import_module, metadata
+from itertools import repeat
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 from statistics import median
 import subprocess
@@ -49,16 +51,17 @@ def inspect_nvidia():
         return {"status": "unavailable", "devices": []}
     try:
         result = subprocess.run(
-            [utility, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"],
+            [utility, "--query-gpu=index,name,driver_version,memory.total", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=8, check=True,
         )
         devices = [
-            {"name": name, "driver": driver, "memory_mib": int(memory) if memory.isdigit() else None}
-            for name, driver, memory in csv.reader(result.stdout.splitlines(), skipinitialspace=True)
+            {"index": int(index), "name": name, "driver": driver,
+             "memory_mib": int(memory) if memory.isdigit() else None}
+            for index, name, driver, memory in csv.reader(result.stdout.splitlines(), skipinitialspace=True)
         ]
         return {"status": "ok", "devices": devices}
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        return {"status": "failed", "devices": [], "error": str(exc)}
+        return {"status": "failed", "devices": [], "error": (getattr(exc, "stderr", None) or str(exc)).strip()}
 
 
 def inspect_packages():
@@ -83,7 +86,7 @@ def inspect_packages():
     return packages
 
 
-def inspect_torch(torch):
+def inspect_torch(torch, cuda_index=0):
     result = {"version": torch.__version__, "built_cuda": torch.version.cuda}
     try:
         cpu = torch.tensor([1.0, 2.0], device="cpu") * 2
@@ -93,12 +96,22 @@ def inspect_torch(torch):
     except (OSError, RuntimeError) as exc:
         result["cpu"] = {"status": "failed", "error": str(exc)}
 
-    cuda = {"status": "unavailable"}
+    cuda = {"status": "unavailable", "index": cuda_index, "devices": []}
     try:
         if torch.cuda.is_available():
-            cuda["device"] = torch.cuda.get_device_name(0)
-            values = torch.tensor([1.0, 2.0], device="cuda:0") * 2
-            torch.cuda.synchronize()
+            for index in range(torch.cuda.device_count()):
+                properties = torch.cuda.get_device_properties(index)
+                cuda["devices"].append({
+                    "index": index, "name": properties.name,
+                    "compute_capability": [properties.major, properties.minor],
+                    "memory_mib": round(properties.total_memory / (1024 ** 2)),
+                })
+            if cuda_index >= len(cuda["devices"]):
+                raise ValueError(f"cuda:{cuda_index} is outside the visible CUDA device range")
+            device = f"cuda:{cuda_index}"
+            cuda["device"] = cuda["devices"][cuda_index]["name"]
+            values = torch.tensor([1.0, 2.0], device=device) * 2
+            torch.cuda.synchronize(device)
             if values.cpu().tolist() != [2.0, 4.0]:
                 raise RuntimeError("CUDA tensor returned an unexpected result")
             cuda["status"] = "ok"
@@ -106,7 +119,7 @@ def inspect_torch(torch):
             cuda["reason"] = "CPU-only PyTorch build"
         else:
             cuda["reason"] = "CUDA-enabled PyTorch cannot see a usable CUDA device"
-    except (OSError, RuntimeError, AssertionError) as exc:
+    except (OSError, RuntimeError, AssertionError, ValueError) as exc:
         cuda.update(status="failed", error=str(exc))
     result["cuda"] = cuda
     return result
@@ -140,39 +153,102 @@ def inspect_checkpoint(path):
     return record
 
 
-def measure_inference(path, frames, mode, torch):
-    from backend.vision.models import YOLOWorker
-    import numpy as np
+@contextmanager
+def inference_frames(count, *, image=None, video=None):
+    if image is None and video is None:
+        import numpy as np
 
-    worker = YOLOWorker(str(path), "edge_readiness", classes=[0], track=mode == "track")
+        yield repeat(np.zeros((480, 640, 3), dtype=np.uint8), count), "generated blank frames"
+        return
+
+    import cv2
+
+    if image is not None:
+        frame = cv2.imread(str(image))
+        if frame is None:
+            raise ValueError(f"Image could not be read: {image}")
+        yield repeat(frame, count), "local image"
+        return
+
+    capture = cv2.VideoCapture(str(video))
+    try:
+        if not capture.isOpened():
+            raise ValueError(f"Video could not be opened: {video}")
+
+        def read_frames():
+            for index in range(count):
+                ok, frame = capture.read()
+                if not ok:
+                    raise ValueError(f"Video supplied {index} decodable frames; the check requires {count}")
+                yield frame
+
+        yield read_frames(), "local video"
+    finally:
+        capture.release()
+
+
+def _track_ids(detections):
+    return {track for detection in detections if (track := detection.get("track_id")) is not None}
+
+
+def measure_inference(path, frames, mode, torch, *, device, image=None, video=None):
+    from backend.vision.models import YOLOWorker
+
+    tracking = mode == "track"
+    worker = YOLOWorker(str(path), "edge_readiness", classes=[0], track=tracking, device=device)
     start = time.perf_counter()
     if not worker.load():
         raise RuntimeError(worker.load_error or "person detector could not load local weights")
     load_ms = (time.perf_counter() - start) * 1000
-    frame = np.zeros((480, 640, 3), dtype=np.uint8)
-    worker.predict(frame)
-    if worker.device == "cuda":
-        torch.cuda.synchronize()
-
     samples = []
     counts = []
-    for _ in range(frames):
-        start = time.perf_counter()
-        detections = worker.predict(frame)
-        if worker.device == "cuda":
-            torch.cuda.synchronize()
-        samples.append((time.perf_counter() - start) * 1000)
-        counts.append(len(detections))
-    return {
-        "status": "ok", "mode": mode, "device": worker.device, "frame_size": [640, 480],
-        "source": "generated blank frames", "warmup_frames": 1, "timed_frames": frames,
+    track_counts = []
+    persistent_track = False
+    with inference_frames(frames + 1, image=image, video=video) as (inputs, source):
+        first = next(inputs)
+        height, width = first.shape[:2]
+        previous_tracks = _track_ids(worker.predict(first))
+        actual_device = str(worker.model.predictor.device)
+        if actual_device != device:
+            raise RuntimeError(f"YOLO used {actual_device} instead of requested {device}")
+        cuda = actual_device.startswith("cuda:")
+        if cuda:
+            torch.cuda.synchronize(actual_device)
+
+        for frame in inputs:
+            start = time.perf_counter()
+            detections = worker.predict(frame)
+            if cuda:
+                torch.cuda.synchronize(actual_device)
+            samples.append((time.perf_counter() - start) * 1000)
+            counts.append(len(detections))
+            if tracking:
+                tracks = _track_ids(detections)
+                track_counts.append(len(tracks))
+                persistent_track |= bool(previous_tracks & tracks)
+                previous_tracks = tracks
+
+    measurement = {
+        "status": "ok", "mode": mode, "device": actual_device, "frame_size": [width, height],
+        "source": source, "warmup_frames": 1, "timed_frames": frames,
         "load_ms": round(load_ms, 3), "median_ms": round(median(samples), 3),
         "p95_ms": round(sorted(samples)[math.ceil(0.95 * frames) - 1], 3),
         "detections_per_frame": counts,
     }
+    if tracking:
+        measurement.update(track_ids_per_frame=track_counts, persistent_track_observed=persistent_track,
+                           tracker_association_device="cpu")
+    if image is not None or video is not None:
+        if not any(counts):
+            measurement.update(status="failed", error="No people were detected in timed frames")
+        elif tracking and not persistent_track:
+            measurement.update(status="failed", error="No track ID persisted across consecutive frames")
+    return measurement
 
 
-def collect_report(weights, inference, frames):
+def collect_report(weights, inference, frames, *, device="auto", require_cuda=False, image=None, video=None):
+    explicit_cuda = device.startswith("cuda:")
+    cuda_index = int(device.split(":")[1]) if explicit_cuda else 0
     packages = inspect_packages()
     try:
         torch = import_module("torch")
@@ -181,34 +257,54 @@ def collect_report(weights, inference, frames):
         pytorch = {"status": "unavailable", "error": str(exc),
                    "cpu": {"status": "unavailable"}, "cuda": {"status": "unavailable"}}
     else:
-        pytorch = inspect_torch(torch)
+        pytorch = inspect_torch(torch, cuda_index)
     bytetrack = inspect_bytetrack()
     checkpoints = {
         "person": inspect_checkpoint(weights),
         "traffic": inspect_checkpoint(ROOT / "weights" / "yolov8s.pt"),
     }
     measurement = {"status": "not_requested"}
+    test_input = image if image is not None else video
+    test_asset = inspect_checkpoint(test_input) if test_input is not None else None
     if inference:
         reason = None
         if checkpoints["person"]["status"] != "ok":
             reason = "local person checkpoint is unavailable"
         elif pytorch["cpu"]["status"] != "ok":
             reason = "PyTorch is unavailable or its CPU check failed"
+        elif (explicit_cuda or require_cuda) and pytorch["cuda"]["status"] != "ok":
+            reason = "Requested CUDA device did not pass the tensor check"
         elif inference == "track" and bytetrack["status"] != "ok":
             reason = "ByteTrack preflight failed"
+        elif test_asset is not None and test_asset["status"] != "ok":
+            reason = "Local test input is unavailable"
         if reason:
             measurement = {"status": "skipped", "mode": inference, "reason": reason}
         else:
+            selected = device
+            if device == "auto":
+                selected = f"cuda:{cuda_index}" if pytorch["cuda"]["status"] == "ok" else "cpu"
             try:
-                measurement = measure_inference(weights, frames, inference, torch)
-            except (ImportError, OSError, RuntimeError, ValueError, AttributeError) as exc:
+                measurement = measure_inference(weights, frames, inference, torch, device=selected,
+                                                image=image, video=video)
+            except (ImportError, OSError, RuntimeError, ValueError, AttributeError, AssertionError) as exc:
                 measurement = {"status": "failed", "mode": inference, "error": str(exc)}
 
     return {
         "python": inspect_python(), "nvidia": inspect_nvidia(), "packages": packages,
         "pytorch": pytorch, "bytetrack": bytetrack, "checkpoints": checkpoints,
-        "inference": measurement,
+        "requested_device": device, "test_input": test_asset, "inference": measurement,
     }
+
+
+def parse_device(value):
+    if value == "cuda":
+        return "cuda:0"
+    if value in ("auto", "cpu"):
+        return value
+    if re.fullmatch(r"cuda:[0-9]+", value):
+        return f"cuda:{int(value.split(':')[1])}"
+    raise argparse.ArgumentTypeError("device must be auto, cpu or cuda:N")
 
 
 def main(argv=None):
@@ -216,10 +312,18 @@ def main(argv=None):
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="local person checkpoint")
     parser.add_argument("--inference", choices=("detect", "track"), help="time the requested worker mode")
     parser.add_argument("--frames", type=int, default=5, help="number of frames to time after warmup")
-    parser.add_argument("--require-cuda", action="store_true", help="fail if the CUDA tensor check fails")
+    parser.add_argument("--device", type=parse_device, default="auto", help="auto, cpu or a visible CUDA device such as cuda:1")
+    parser.add_argument("--require-cuda", action="store_true", help="require a working CUDA device for this check")
+    media = parser.add_mutually_exclusive_group()
+    media.add_argument("--image", type=Path, help="local image with people, repeated across frames")
+    media.add_argument("--video", type=Path, help="local video with people, read in frame order")
     args = parser.parse_args(argv)
     if args.frames < 1:
         parser.error("--frames must be positive")
+    if (args.image or args.video) and args.inference is None:
+        parser.error("--image and --video require --inference")
+    if args.device == "cpu" and args.require_cuda:
+        parser.error("--require-cuda cannot be used with --device cpu")
     weights = args.weights.resolve()
     if weights.suffix.lower() != ".pt":
         parser.error("--weights must be a local .pt checkpoint")
@@ -227,10 +331,14 @@ def main(argv=None):
     with TemporaryDirectory(prefix="crowdguard-edge-") as config, redirect_stdout(sys.stderr):
         os.environ.update(YOLO_CONFIG_DIR=config, YOLO_AUTOINSTALL="False", YOLO_OFFLINE="True",
                           YOLO_VERBOSE="False", HF_HUB_OFFLINE="1")
-        report = collect_report(weights, args.inference, args.frames)
+        report = collect_report(weights, args.inference, args.frames, device=args.device,
+                                require_cuda=args.require_cuda,
+                                image=args.image.resolve() if args.image else None,
+                                video=args.video.resolve() if args.video else None)
     print(json.dumps(report, indent=2, allow_nan=False))
     failed = (args.inference and report["inference"]["status"] != "ok"
-              or args.require_cuda and report["pytorch"]["cuda"]["status"] != "ok")
+              or (args.require_cuda or args.device.startswith("cuda:"))
+              and report["pytorch"]["cuda"]["status"] != "ok")
     return int(bool(failed))
 
 

@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from backend import main
 from backend.observations import ObservationFrame
 from backend.simulation import SimulationEngine
+from backend.vision import pipeline as vision_module
 from backend.vision.models import YOLOWorker
 from backend.vision.pipeline import VisionPipeline
 from scripts import export_vision
@@ -152,6 +153,76 @@ def test_replay_emits_measured_person_empty_frame_and_end(camera):
     assert second.people == ()
     assert ended == [first.session_id]
     assert engine.get_state()["observation"]["status"] == "unavailable"
+    health = camera.capture_health()
+    assert health["source"] == "replay"
+    assert health["processed_frames"] == health["latency_sample_count"] == 2
+    assert health["read_failures"] == 0
+    assert health["hardware_dropped_frames"] is None
+
+
+def test_capture_health_tracks_disconnect_recovery_and_stop(camera, monkeypatch):
+    camera, _ = camera
+    camera.workers = {"crowd": FixtureWorker()}
+    camera._scene_model = None
+    first, recovered = FixtureCapture(), FixtureCapture()
+    captures = iter((None, recovered))
+    observations, states, opens = [], [], []
+
+    async def reopen(_source):
+        opens.append(camera.capture_health()["reconnect_attempts"])
+        return next(captures)
+
+    def observe(frame):
+        observations.append(frame)
+        if len(observations) == 3:
+            camera.stop()
+
+    camera.on_observation = observe
+    camera.on_vision_update = lambda event: states.append((event["stream_status"], camera.capture_health()))
+    monkeypatch.setattr(camera, "open_capture", reopen)
+    monkeypatch.setattr(vision_module, "LIVE_RETRY_SEC", 0)
+    asyncio.run(camera.run_capture(first, "camera", "west"))
+
+    assert first.released and recovered.released
+    assert opens == [1, 2]
+    assert observations[0].session_id == observations[1].session_id != observations[2].session_id
+    disconnected = next(health for status, health in states if status == "disconnected")
+    assert disconnected["processed_frames"] == 2 and disconnected["read_failures"] == 1
+    assert disconnected["latest_frame_age_sec"] >= 0
+    health = camera.capture_health()
+    assert camera.stream_status == "stopped"
+    assert health["source"] == "camera"
+    assert health["processed_frames"] == health["latency_sample_count"] == 3
+    assert health["read_failures"] == health["reconnect_successes"] == 1
+    assert health["reconnect_attempts"] == 2
+    assert health["capture_to_observation_p95_ms"] >= 0
+
+
+def test_capture_health_bounds_latency_and_refreshes_in_status_and_stream(camera, monkeypatch):
+    camera, _ = camera
+    camera._capture_latency_ms.extend(range(130))
+    camera._latest_capture_monotonic = time.monotonic() - 3
+    monkeypatch.setattr(main, "vision_pipeline", camera)
+    monkeypatch.setattr(main, "ENABLE_VISION", True)
+    monkeypatch.setattr(main, "latest_vision_update", {"stream_status": "disconnected"})
+    client = TestClient(main.app, client=("127.0.0.1", 5000))
+    health = client.get("/api/vision/status").json()["capture_health"]
+    assert health["latency_sample_count"] == 120
+    assert health["capture_to_observation_p95_ms"] == 123
+    assert health["latest_frame_age_sec"] >= 3
+
+    async def publish(update):
+        assert update["type"] == "vision_update"
+        assert update["data"]["stream_status"] == "disconnected"
+        streamed = update["data"]["capture_health"]
+        assert streamed["capture_to_observation_p95_ms"] == 123
+        assert streamed["latest_frame_age_sec"] >= health["latest_frame_age_sec"] + 1
+        raise asyncio.CancelledError
+
+    camera._latest_capture_monotonic -= 1
+    monkeypatch.setattr(main, "manager", SimpleNamespace(active_connections=[object()], broadcast=publish))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main.broadcast_vision_state())
 
 
 def test_boxes_are_read_from_named_yolo_fields():

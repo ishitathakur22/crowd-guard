@@ -128,6 +128,7 @@ http://localhost:8001/static/index.html
 | `CROWDGUARD_PILOT` | `0` | Set to `1` for the observation-only venue pilot. |
 | `CROWDGUARD_VISION_TOKEN` | Unset | Bearer token for external observation ingestion. Keep the value outside the repository. |
 | `CROWDGUARD_CALIBRATION_PATH` | `backend/data/vision_calibration.json` | Location of the local calibration file. Set an approved path outside the checkout for a venue pilot. |
+| `CROWDGUARD_CAMERA_REGISTRY` | Unset | Path to the priority-ordered calibrations for external multi-camera shadow mode. |
 | `CROWD_VENUE_LAYOUT` | Unset | Path to the venue layout JSON. |
 | `CROWD_GATE_ARRIVALS` | Unset | Path to the measured per-gate arrival profile JSON. |
 | `CROWD_SFM_PROFILE` | Unset | Path to an explicitly selected physics fit report. |

@@ -4,9 +4,11 @@ prediction forecasting, dynamic rerouting, and gate actuation.
 """
 
 import os
+import json
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass, replace
 from math import isfinite
 import numpy as np
 from typing import List, Dict, Tuple, Optional
@@ -26,7 +28,8 @@ from .prediction import PredictionEngine
 from .ingress import ArrivalModel
 from .autopilot import Autopilot
 from .rng import Rng, seed_from_env
-from .observations import ObservationFrame, covered_people, rasterize_coverage
+from .observations import ObservationFrame, covered_people, namespaced_track_id, rasterize_coverage
+from .camera_tracks import CameraTrackAssociator, TrackSample
 
 
 # Simulated seconds advanced by one engine tick. The physics integrator runs at
@@ -45,6 +48,13 @@ MAX_REROUTES_PER_TICK = 40
 # in simulated seconds unless re-issued.
 DIVERT_DURATION_SEC = 120.0
 OBSERVATION_MAX_AGE_SEC = 2.0
+
+
+@dataclass(frozen=True)
+class CameraObservation:
+    frame: ObservationFrame
+    coverage: np.ndarray
+    available: bool = True
 
 
 class SimulationEngine:
@@ -76,7 +86,7 @@ class SimulationEngine:
         self._state_lock = threading.Lock()
         self._state_snapshot: Optional[dict] = None
         self._heatmap_snapshot: Optional[dict] = None
-        self._published_frame: Optional[ObservationFrame] = None
+        self._published_frame: ObservationFrame | tuple[ObservationFrame, ...] | None = None
         self._observation_lock = threading.Lock()
         self._observation: Optional[ObservationFrame] = None
         self._observation_coverage = None
@@ -84,9 +94,16 @@ class SimulationEngine:
         self._last_observed_arrival_time = None
         self._observation_available = False
         self._retired_sessions = deque(maxlen=64)
+        self._camera_priority: tuple[str, ...] = ()
+        self._camera_frames: dict[str, CameraObservation] = {}
+        self._retired_camera_sessions: dict[str, deque] = {}
+        self._multi_camera_start = None
+        self._multi_camera_elapsed = 0.0
+        self._multi_camera_sequence = 0
+        self._venue_tracks = CameraTrackAssociator()
         self._observation_max_age = observation_max_age_sec
         self._coverage = None
-        self._applied_frame: Optional[ObservationFrame] = None
+        self._applied_frame: ObservationFrame | tuple[ObservationFrame, ...] | None = None
         self._applied_source = None
         self._shadow_mode = shadow_mode or venue is not None
         self._observation_metadata = self._observation_status(None, None, False, time.monotonic())
@@ -472,6 +489,8 @@ class SimulationEngine:
     def ingest_observation(self, frame: ObservationFrame) -> bool:
         """Publish one immutable producer frame. A session has increasing sequence numbers."""
         with self._observation_lock:
+            if self._camera_priority:
+                return False
             previous = self._observation
             if frame.session_id in self._retired_sessions:
                 return False
@@ -503,6 +522,67 @@ class SimulationEngine:
             if current is not None and session_id in (None, current.session_id):
                 self._retired_sessions.append(current.session_id)
                 self._observation_available = False
+
+    def configure_camera_priority(self, camera_ids: tuple[str, ...]):
+        """Enable the fixed multi-camera registry before ingesting observations."""
+        priority = tuple(camera_ids)
+        if (any(not isinstance(camera_id, str) or not camera_id.strip() for camera_id in priority)
+                or len(set(priority)) != len(priority)):
+            raise ValueError("Camera priority requires distinct nonempty camera IDs")
+        with self._observation_lock:
+            if priority == self._camera_priority:
+                return
+            if self._camera_priority or self._observation is not None:
+                raise RuntimeError("Configure the camera registry before starting observation ingest")
+            self._camera_priority = priority
+            self._retired_camera_sessions = {camera_id: deque(maxlen=64) for camera_id in priority}
+            self._shadow_mode = True
+            self.sim_speed = 1.0
+
+    def ingest_multi_observation(self, frame: ObservationFrame) -> bool:
+        """Accept a calibrated frame independently of the other camera streams."""
+        if frame.source != "camera" or frame.calibration_revision is None or frame.coverage is None:
+            return False
+        with self._observation_lock:
+            retired = self._retired_camera_sessions.get(frame.camera_id)
+            if retired is None or frame.session_id in retired:
+                return False
+            latest = self._camera_frames.get(frame.camera_id)
+            if latest is not None:
+                previous = latest.frame
+                if frame.captured_at < previous.captured_at:
+                    return False
+                if frame.session_id == previous.session_id and (
+                    frame.sequence <= previous.sequence or frame.calibration_revision != previous.calibration_revision
+                    or frame.coverage != previous.coverage
+                ):
+                    return False
+            if latest is not None and latest.frame.coverage == frame.coverage:
+                coverage = latest.coverage
+            else:
+                coverage = rasterize_coverage(frame.coverage, self.width, self.height)
+                for x, y in self.walls_cache:
+                    coverage[y, x] = False
+                coverage.setflags(write=False)
+            if latest is not None and latest.available and latest.frame.session_id != frame.session_id:
+                retired.append(latest.frame.session_id)
+            if self._multi_camera_start is None:
+                self._multi_camera_start = frame.captured_at
+            self._multi_camera_sequence += 1
+            self._camera_frames[frame.camera_id] = CameraObservation(frame, coverage)
+        return True
+
+    def clear_multi_observation(self, camera_id: str, session_id: str) -> bool:
+        """Invalidate only the current session of the specified camera."""
+        with self._observation_lock:
+            latest = self._camera_frames.get(camera_id)
+            if latest is None or latest.frame.session_id != session_id:
+                return False
+            if latest.available:
+                self._retired_camera_sessions[camera_id].append(session_id)
+                self._camera_frames[camera_id] = replace(latest, available=False)
+                self._multi_camera_sequence += 1
+            return True
 
     @staticmethod
     def _frame_source(frame):
@@ -546,6 +626,8 @@ class SimulationEngine:
 
     def _select_observation(self):
         """Take one frame and calibration snapshot for every consumer in this tick."""
+        if self._camera_priority:
+            return self._select_multi_observation()
         with self._observation_lock:
             frame = self._observation
             coverage = self._observation_coverage
@@ -580,6 +662,130 @@ class SimulationEngine:
             arrival_time = frame.captured_at if frame.source == "replay" else frame.captured_at - start
         return switched, arrival_time
 
+    def _camera_snapshot(self, now):
+        with self._observation_lock:
+            observations = tuple((camera_id, self._camera_frames.get(camera_id))
+                                 for camera_id in self._camera_priority)
+            sequence, started_at = self._multi_camera_sequence, self._multi_camera_start
+        cameras, active = [], []
+        for camera_id, observation in observations:
+            frame = observation.frame if observation else None
+            state = self._observation_status(frame, observation.coverage if observation else None,
+                                             bool(observation and observation.available), now)
+            cameras.append({
+                "camera_id": camera_id, "owned_cells": None,
+                **{field: state[field] for field in (
+                    "status", "session_id", "sequence", "captured_at", "calibration_revision",
+                    "age_sec", "observed_count", "fallback_reason",
+                )},
+            })
+            if state["status"] == "fresh":
+                active.append(observation)
+        aggregate = self._observation_status(None, None, False, now)
+        aggregate.update(
+            source="camera", source_id="multi-camera", sequence=sequence, cameras=cameras,
+            camera_count=len(cameras), active_camera_count=len(active),
+        )
+        if active:
+            session_id = json.dumps(tuple(self._frame_source(obs.frame) for obs in active), separators=(",", ":"))
+            aggregate.update(status="fresh", fallback_reason=None, session_id=session_id,
+                             captured_at=min(obs.frame.captured_at for obs in active),
+                             age_sec=round(max(obs.frame.age(now) for obs in active), 3))
+        else:
+            for status in ("stale", "uncalibrated", "unavailable"):
+                unavailable = next((row for row in cameras if row["status"] == status
+                                    and row["session_id"] is not None), None)
+                if unavailable is not None:
+                    aggregate.update(status=status, fallback_reason=unavailable["fallback_reason"],
+                                     age_sec=unavailable["age_sec"])
+                    break
+        return aggregate, active, started_at
+
+    def _clear_handoff_segment(self, first, second):
+        """Check the walkable cells traversed between two calibrated positions."""
+        if not self.walls_cache:
+            return True
+        fractions = {0.0, 1.0}
+        for start, end in ((first.x, second.x), (first.y, second.y)):
+            if start != end:
+                for edge in range(int(min(start, end)) + 1, int(max(start, end)) + 1):
+                    fraction = (edge - start) / (end - start)
+                    if 0 < fraction < 1:
+                        fractions.add(fraction)
+        cuts = sorted(fractions)
+        for begin, end in zip(cuts, cuts[1:]):
+            middle = (begin + end) / 2
+            x = int(first.x + (second.x - first.x) * middle)
+            y = int(first.y + (second.y - first.y) * middle)
+            if self.grid[y][x] == CellType.WALL.value:
+                return False
+        return True
+
+    def _select_multi_observation(self):
+        now = time.monotonic()
+        metadata, active, started_at = self._camera_snapshot(now)
+        frames = tuple(observation.frame for observation in active)
+        sources = tuple(self._frame_source(frame) for frame in frames)
+        coverage = np.zeros((self.height, self.width), dtype=bool) if active else None
+        masks = {observation.frame.camera_id: observation.coverage for observation in active}
+        detections, samples = {}, []
+        for frame in frames:
+            people = list(covered_people(frame.people, masks[frame.camera_id]))
+            detections[frame.camera_id] = people
+            stamp = frame.received_at if frame.capture_monotonic is None else min(frame.received_at, frame.capture_monotonic)
+            samples.extend(
+                TrackSample(frame.camera_id, namespaced_track_id(frame, person.track_id), person.x, person.y, stamp)
+                for person in people if person.track_id is not None
+            )
+
+        def can_link(first, second, simultaneous):
+            if simultaneous:
+                first_mask, second_mask = masks.get(first.camera_id), masks.get(second.camera_id)
+                if first_mask is None or second_mask is None:
+                    return False
+                if not (first_mask[int(second.y), int(second.x)] or second_mask[int(first.y), int(first.x)]):
+                    return False
+            return self._clear_handoff_segment(first, second)
+
+        track_ids = self._venue_tracks.associate(samples, now, can_link=can_link)
+        published_ids = set()
+        self.real_agents = []
+        rows = {row["camera_id"]: row for row in metadata["cameras"]}
+        for observation in active:
+            frame = observation.frame
+            owned = observation.coverage & ~coverage
+            coverage |= owned
+            counted = 0
+            for index, person in enumerate(covered_people(detections[frame.camera_id], owned)):
+                track_id = (track_ids[namespaced_track_id(frame, person.track_id)]
+                            if person.track_id is not None else None)
+                if track_id is not None:
+                    if track_id in published_ids:
+                        continue
+                    published_ids.add(track_id)
+                counted += 1
+                self.real_agents.append({
+                    "x": person.x, "y": person.y, "track_id": track_id, "camera_id": frame.camera_id,
+                    "camera_track_id": person.track_id,
+                    "id": f"observed_{track_id}" if track_id is not None else
+                    f"observed_untracked_{namespaced_track_id(frame, index)}",
+                    "confidence": person.confidence, "class_id": 0,
+                })
+            rows[frame.camera_id].update(owned_cells=int(owned.sum()), observed_count=counted)
+        arrival_time = None
+        if frames:
+            self._multi_camera_elapsed = max(self._multi_camera_elapsed,
+                                             max(frame.captured_at for frame in frames) - started_at)
+            arrival_time = self._multi_camera_elapsed
+            metadata.update(coverage=coverage.tolist(), observed_count=len(self.real_agents))
+        switched = (self._applied_source != sources or not np.array_equal(self._coverage, coverage)
+                    or not self._observation_metadata["shadow_mode"])
+        self._applied_source = sources
+        self._applied_frame = frames
+        self._coverage = coverage
+        self._observation_metadata = metadata
+        return switched, arrival_time
+
     def _reset_forecast(self):
         self.prediction_engine.reset_forecast()
         self.predictions = []
@@ -597,7 +803,8 @@ class SimulationEngine:
         self.sim_time += TICK_DURATION_SEC
         switched, observed_time = self._select_observation()
         if switched:
-            self._last_observed_arrival_time = None
+            if not self._camera_priority:
+                self._last_observed_arrival_time = None
             self._reset_forecast()
             self.density_analyzer.density_history.clear()
             self.density_analyzer.active_alerts.clear()
@@ -1169,6 +1376,8 @@ class SimulationEngine:
 
     def _snapshot_observation(self, metadata, frame):
         """Expire published observations even when the simulation worker is busy."""
+        if self._camera_priority:
+            return self._snapshot_multi_observation(metadata, frame)
         if not self.shadow_mode:
             return metadata, False
         with self._observation_lock:
@@ -1189,6 +1398,25 @@ class SimulationEngine:
             current_status["status"] = "unavailable"
             current_status["fallback_reason"] = "awaiting_observation"
         return current_status, frame is not None or not metadata["shadow_mode"]
+
+    def _snapshot_multi_observation(self, metadata, frames):
+        now = time.monotonic()
+        current, active, _ = self._camera_snapshot(now)
+        if isinstance(frames, tuple) and frames and (
+            tuple(self._frame_source(frame) for frame in frames) ==
+            tuple(self._frame_source(observation.frame) for observation in active)
+        ):
+            ages = {frame.camera_id: frame.age(now) for frame in frames}
+            if max(ages.values()) <= self._observation_max_age:
+                published = {row["camera_id"]: row for row in metadata["cameras"]}
+                cameras = [
+                    {**published[row["camera_id"]], "age_sec": round(ages[row["camera_id"]], 3)}
+                    if row["camera_id"] in ages else row for row in current["cameras"]
+                ]
+                return {**metadata, "age_sec": round(max(ages.values()), 3), "cameras": cameras}, False
+        if current["status"] == "fresh":
+            current.update(status="unavailable", fallback_reason="awaiting_observation")
+        return current, bool(frames) or not metadata["shadow_mode"]
 
     def combined_density(self, walkable=None) -> np.ndarray:
         """Replace simulated occupancy inside the fresh, calibrated footprint."""

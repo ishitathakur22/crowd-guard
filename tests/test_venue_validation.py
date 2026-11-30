@@ -7,6 +7,7 @@ import pytest
 from backend.ingress import MeasuredGateArrivals
 from backend.metrics import displacement_errors, exit_time_curve, nearest_neighbor_distances, overlap_rate
 from backend.observations import ObservationFrame, ObservationPerson, rasterize_coverage
+from backend.prediction import PredictionEngine
 from backend.venue import VenueLayout
 from scripts.eval_venue import (
     count_gate_crossings, evaluate, load_frames, load_manual_headcounts, score_advisories,
@@ -92,6 +93,119 @@ def test_venue_eval_uses_later_reference_only_for_matching_horizons(venue):
     assert warning["false_alert_cells"] is None
 
 
+@pytest.fixture
+def warning_replay(venue, monkeypatch):
+    clear = np.zeros((venue.height, venue.width))
+    busy = clear.copy()
+    # One 20-person count makes the nine surrounding density neighborhoods breach.
+    busy[2, 2] = 20
+    polygon = ((0, 0), (venue.width, 0), (venue.width, venue.height), (0, venue.height))
+
+    def replay(truth, busy_horizons, *, horizons=(1, 2), cuts=(5,), tolerance=0):
+        def forecast(engine, *_args, sim_time_sec, **_options):
+            grids = [(offset, busy if offset in busy_horizons else clear)
+                     for offset in range(1, max(horizons) + 1)]
+            engine.last_forecast_grids = grids
+            engine._build_eta_maps(grids, sim_time_sec)
+            return [engine._snapshot_from_density(grid, offset) for offset, grid in grids]
+
+        monkeypatch.setattr(PredictionEngine, "forecast", forecast)
+        return evaluate(venue, dict.fromkeys(cuts, ()), truth, polygon, cuts, horizons, 1,
+                        tolerance, seed=42)
+
+    return replay
+
+
+def test_warning_replay_uses_first_native_breach_and_respects_each_horizon(warning_replay):
+    crowd = tuple(ObservationPerson(2.5, 2.5, i) for i in range(20))
+    report = warning_replay({5: (), 5.25: crowd, 5.5: crowd, 6: (), 7: ()}, {2})
+
+    # The short-lived breach clears before either point-in-time reference.
+    snapshots = report["summary_by_horizon_sec"]
+    assert snapshots["1"]["model_breaches"]["observed_breach_cells"] == 0
+    assert snapshots["2"]["model_breaches"]["false_alert_cells"] == 9
+
+    short = report["warning_summary_by_horizon_sec"]["1"]
+    assert short["fully_sampled_cuts"] == 1
+    assert short["observed_breach_cells"] == short["missed_alert_cells"] == 9
+    assert short["true_alert_cells"] == short["false_alert_cells"] == 0
+    assert short["lead_time_sec"] is None
+    assert short["operator_advisories"]["issued"] == 0
+
+    long = report["warning_summary_by_horizon_sec"]["2"]
+    assert long["fully_sampled_cuts"] == 1
+    assert long["observed_breach_cells"] == long["true_alert_cells"] == 9
+    assert long["missed_alert_cells"] == long["false_alert_cells"] == 0
+    assert long["lead_time_sec"] == {"min": 0.25, "median": 0.25, "max": 0.25}
+    assert long["operator_advisories"] == {
+        "issued": 1, "matched": 1, "false_alerts": 0, "unverified": 0,
+        "lead_time_sec": {"min": 0.25, "median": 0.25, "max": 0.25},
+        "eta_error_sec": {"min": 1.75, "median": 1.75, "max": 1.75},
+    }
+    assert report["forecast_cells_by_cut"][0]["lead_times_sec"] == [0.25] * 9
+
+
+def test_warning_replay_distinguishes_a_missing_endpoint_from_explicit_empty(warning_replay):
+    report = warning_replay({5: (), 5.5: ()}, {1}, horizons=(1,))
+    incomplete = report["warning_summary_by_horizon_sec"]["1"]
+    assert incomplete["requested_cuts"] == incomplete["cuts_with_initial_reference"] == 1
+    assert incomplete["cuts_with_future_reference"] == 1
+    assert incomplete["fully_sampled_cuts"] == 0
+    assert incomplete["false_alert_cells"] is None
+    assert incomplete["unverified_alert_cells"] == 9
+    assert incomplete["lead_time_sec"] is None
+    assert incomplete["operator_advisories"]["unverified"] == 1
+
+    report = warning_replay({5: (), 6: ()}, {1}, horizons=(1,))
+    complete = report["warning_summary_by_horizon_sec"]["1"]
+    assert complete["fully_sampled_cuts"] == 1
+    assert complete["observed_breach_cells"] == complete["missed_alert_cells"] == 0
+    assert complete["false_alert_cells"] == 9
+    assert complete["unverified_alert_cells"] == 0
+    assert complete["operator_advisories"]["false_alerts"] == 1
+
+
+def test_warning_summary_keeps_partial_and_complete_cuts_distinct(warning_replay):
+    # Both cuts have a two-second endpoint. Only the second has the earlier forecast slot.
+    report = warning_replay({5: (), 7: (), 10: (), 11: (), 12: ()}, {2},
+                            horizons=(2,), cuts=(5, 10))
+    summary = report["warning_summary_by_horizon_sec"]["2"]
+    assert summary["requested_cuts"] == summary["cuts_with_future_reference"] == 2
+    assert summary["fully_sampled_cuts"] == 1
+    assert summary["false_alert_cells"] == summary["unverified_alert_cells"] == 9
+
+
+def test_warning_replay_requires_reference_at_or_before_the_cut(warning_replay):
+    report = warning_replay({5.125: (), 6: ()}, {1}, horizons=(1,), tolerance=0.25)
+
+    assert report["headcounts_at_cuts"] == []
+    snapshot = report["summary_by_horizon_sec"]["1"]
+    assert snapshot["paired_samples"] == 1
+    assert snapshot["model_breaches"]["paired_samples"] == 0
+    warning = report["warning_summary_by_horizon_sec"]["1"]
+    assert warning["cuts_with_initial_reference"] == warning["cuts_with_future_reference"] == 0
+    assert warning["observed_breach_cells"] is None
+    assert warning["true_alert_cells"] is None
+    assert warning["missed_alert_cells"] is None
+    assert warning["false_alert_cells"] is None
+    assert warning["lead_time_sec"] is None
+
+
+def test_warning_window_excludes_reference_after_horizon(warning_replay):
+    crowd = tuple(ObservationPerson(2.5, 2.5, i) for i in range(20))
+    report = warning_replay({5: (), 6.125: crowd}, {1}, horizons=(1,), tolerance=0.25)
+
+    # Endpoint density can pair within tolerance while warning outcomes stay causal.
+    snapshot = report["summary_by_horizon_sec"]["1"]
+    assert snapshot["model_breaches"]["true_alert_cells"] == 9
+    warning = report["warning_summary_by_horizon_sec"]["1"]
+    assert warning["cuts_with_initial_reference"] == 1
+    assert warning["cuts_with_future_reference"] == warning["fully_sampled_cuts"] == 0
+    assert warning["observed_breach_cells"] is None
+    assert warning["false_alert_cells"] is None
+    assert warning["unverified_alert_cells"] == 9
+
+
 def test_replay_frame_provenance_detects_calibration_drift(tmp_path):
     path = tmp_path / "observations.jsonl"
     row = {"camera_id": "north", "calibration_sha256": "calibration-a",
@@ -122,6 +236,32 @@ def test_advisory_lead_time_requires_reference_coverage():
     assert matched["lead_time_sec"] == 60 and matched["outcome"] == "matched"
     assert unknown["outcome"] == "insufficient_reference"
     assert score_advisories(alerts, mask, truth, fully_sampled=True)[1]["outcome"] == "false_alert"
+
+
+def test_advisory_scores_eta_and_leaves_unobserved_floor_unverified():
+    walkable = np.ones((5, 15), dtype=bool)
+    neighborhood = walkable.copy()
+    neighborhood[2, [1, 10]] = False
+    first_breach = np.full(walkable.shape, np.inf)
+    first_breach[2, 1] = 1
+    first_breach[2, 3] = 3
+    alerts = [
+        {"cell_x": 2, "cell_y": 2, "eta_sec": 5, "warning_id": "matched"},
+        {"cell_x": 12, "cell_y": 2, "eta_sec": 5, "warning_id": "unverified"},
+    ]
+
+    matched, unverified = score_advisories(alerts, neighborhood, first_breach,
+                                         fully_sampled=True, walkable=walkable)
+    assert matched["outcome"] == "matched"
+    assert matched["lead_time_sec"] == 3
+    assert matched["eta_error_sec"] == 2
+    assert unverified["outcome"] == "insufficient_reference"
+    assert unverified["eta_error_sec"] is None
+
+    walkable[2, 10] = False
+    _, false_alert = score_advisories(alerts, neighborhood, first_breach,
+                                      fully_sampled=True, walkable=walkable)
+    assert false_alert["outcome"] == "false_alert"
 
 
 def test_manual_headcounts_match_timestamps_and_only_count_visible_people(venue, tmp_path):

@@ -2,7 +2,7 @@
 
 **Goal.** Start a forecast from a measured crowd and score it against what happens next. The first venue milestone is a single fixed camera, a measured portion of the floor and a recorded replay that runs through the same ingestion path as the pilot.
 
-**Scope.** This plan applies to commit `296f9c1`. Six subagents reviewed validation, physics and ingress, vision, fusion, the operator interface and deployment. The simulation remains the regression baseline. A venue claim requires independent human measurements.
+**Scope.** The original review used commit `296f9c1` and covered validation, physics and ingress, vision, fusion, the operator interface and deployment. The simulation remains the regression baseline. A venue claim requires independent human measurements.
 
 ## Implementation status
 
@@ -10,16 +10,22 @@
 
 - The pilot preflight validates the camera geometry, independent calibration check points, clip dimensions and input timelines. The runner checks clip and calibration provenance, uses detector frames available by each forecast cut, and compares the forecast with persistence where spatial annotations support it.
 - Manual headcounts are enough to run occupancy validation. Gate tallies and spatial forecast validation are available when their reference data are supplied. Missing frames, partially tracked windows and out-of-coverage gates have explicit statuses.
+- The venue replay scores warning grid cells and operator advisories through each horizon and measures lead time from each cut to the first annotated breach. It uses annotations between forecast steps and reports unmatched predictions as unverified when scheduled references are missing. A calibrated replay with independent annotations and enough congestion events is still needed to measure warning accuracy. [Venue validation guide](docs/venue-validation.md#read-the-congestion-warning-scores)
 - The HERMES adapter produces whole-run motion validation inputs from published trajectories and media-time spatial annotations for a matching calibrated replay. The archive download host could not be resolved from the execution environment. Public-archive accuracy scores require the original files. [Public benchmark workflow](docs/phase2-public.md)
 - The supplied Zenodo 1054017 ZIP enabled a measured four-run bottleneck benchmark. Pooled two-second held-out ADE was 0.596 m for default physics, 0.316 m for fitted physics and 0.213 m for constant velocity. The fitted profile is for offline comparison. [Measured results and reproduction commands](docs/phase2-public.md#measured-results)
 - The trajectory fitter checks interaction support in the training set and rejects duplicated observations or shared capture groups across the split. The edge audit verifies local checkpoints, interpreter packages, CUDA and ByteTrack separately. [Trajectory protocol](docs/phase2-trajectories.md) · [Edge audit](docs/phase2-edge.md)
+- Pilot reports record source hashes, runtime versions, the resolved calibration and the effective forecast settings. [Pilot inputs and reports](docs/phase2-inputs.md)
+- The Windows CUDA edge profile can provision SmolVLM2 for live scene descriptions. YOLO and SmolVLM2 both measured faster on the RTX 4060, and ByteTrack association runs on CPU. The offline vision scorer reports pedestrian precision, recall, IDF1, MOTA and identity switches from independently annotated frames. Field scores still require a labeled recording. [Edge setup](docs/edge-pilot.md#local-shadow-pilot) · [Vision evaluation](docs/vision-evaluation.md)
+- The vision dashboard and status API expose processed frame count and age, read failures, reconnect attempts and successes, and rolling processing p95. Synthetic fixtures exercise loss and recovery. [Review and recovery](docs/edge-pilot.md#review-and-recovery)
+- Multi-camera shadow mode accepts independent calibrated publishers through a shared registry. A priority order assigns each overlapping floor cell to one fresh source, and the dashboard displays union coverage, aggregate occupancy and individual stream status. Synthetic checks exercise overlap and loss of a single source. [Multi-camera guide](docs/multi-camera.md)
+- The server assigns venue IDs across unambiguous camera handoffs using measured positions and capture times. Registry diagnostics show walkable overlap and gaps. The handoff recorder exports fused tracks for offline scoring of ID retention, switches and misses. [Multi-camera guide](docs/multi-camera.md#follow-a-track-across-views) · [Handoff validation](docs/handoff-validation.md)
 
 ### Recalibration follow-up
 
 - The controlled speed–density fit selected `B=0.18` m and rear social-force weight `0.75`. On the two held-out corridor simulations, RMSE against Weidmann fell from 0.425 to 0.062 m/s and from 0.411 to 0.091 m/s. The original transient diagnostic still exposes the legacy default's 0.012 m/s speed drop against the 0.409 m/s reference. Use the corridor candidate for offline evaluation.
 - The offline history trend lowered held-out hotspot busy-cell error to 0.745 people/m² from 1.294 for continuum and 0.787 for persistence. It matched 4 of 47 new cell-cut breaches in the native replay and produced 16 false breach cells. Persistence beat trend on the default holdout and on hotspot local-density error. [Benchmark protocols and results](benchmarks/README.md)
 - The Lyon preview fit used measured tracks from six sites and held out three transport sites. The fitted model scored 0.382 m sample-weighted ADE, compared with 0.345 m for default physics and 0.167 m for constant velocity. The preview rows show individual motion, so interaction calibration still needs the full location files. [Venue validation](docs/venue-validation.md)
-- A local Chrome run verified calibrated HTTP observations through both maps, including occupancy dropping to zero, stale expiry, recovery and explicit disconnect. The local YOLOv8n checkpoint ran offline in CPU detection mode. The RTX 4050 is visible to the NVIDIA driver. Physical camera capture, CUDA inference and ByteTrack remain open in the working Python environment.
+- A local Chrome run verified calibrated HTTP observations through both maps, including occupancy dropping to zero, stale expiry, recovery and explicit disconnect. A later public-image smoke test verified CUDA YOLO and SmolVLM2 with ByteTrack on the RTX 4060. The measurements for physical cameras remain pending. [Edge readiness](docs/phase2-edge.md)
 - The integrated suite passed 185 tests on Python 3.13.14. The legacy strict speed–density diagnostic is available separately from the held-out corridor regression.
 
 ### Single-camera pilot implementation
@@ -28,7 +34,7 @@
 - Calibrated single-camera input, offline export, observed-density forecasting, dashboard coverage and shadow controls are implemented. Use [the venue validation guide](docs/venue-validation.md) to run a replay against independent annotations and [the edge pilot runbook](docs/edge-pilot.md) to exercise stream recovery.
 - Shared physics parameters and the trajectory fitter are implemented. The default physics still fails the speed–density check on the original four-crowd-size protocol. Measured trajectories and held-out scenes are required for a real refit. The local Python 3.12 virtual environment could not launch, so tests ran on Python 3.13.14.
 - The integrated Python suite recorded 161 passes and the original speed–density failure. The simulation-only deployment smoke and the synthetic venue replay, gate crossing and calibrated ingestion checks passed.
-- Venue measurements, MOT datasets, target GPU throughput and operator feedback are needed to establish field performance. Optional depth and VLM work and external alerting are later decisions.
+- Venue measurements, MOT datasets, sustained edge throughput and operator feedback are needed to establish field performance. Optional depth and external alerting are later decisions.
 
 **Original test baseline.** A full run before implementation produced 133 passes and one failure. In `test_fundamental_diagram_slows_with_density`, crowd speed dropped by 0.012 m/s across the sampled range. The reference curve dropped by 0.409 m/s. This test uses a different protocol from the historical stored benchmark below.
 

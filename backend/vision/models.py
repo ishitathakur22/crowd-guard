@@ -8,7 +8,7 @@ import torch
 import logging
 from importlib import import_module
 
-from .model_manager import model_manager
+from .model_manager import model_manager, resolve_device
 
 logger = logging.getLogger("VisionModels")
 
@@ -17,9 +17,9 @@ logger = logging.getLogger("VisionModels")
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 class BaseVisionModel:
-    def __init__(self, model_path: str, device: str = 'cuda'):
+    def __init__(self, model_path: str, device: str | None = None):
         self.model_path = model_path
-        self.device = model_manager.device  # Use manager's device
+        self.device = model_manager.device if device is None else resolve_device(device)
         self.model = None
         self.loaded = False
 
@@ -43,7 +43,7 @@ class YOLOWorker(BaseVisionModel):
     DEFAULT_CONF = 0.20
 
     def __init__(self, model_path: str, task_name: str, classes: list = None,
-                 device: str = 'cuda', conf: float = None, track: bool = False):
+                 device: str | None = None, conf: float = None, track: bool = False):
         super().__init__(model_path, device)
         self.task_name = task_name
         self.classes = classes
@@ -55,7 +55,7 @@ class YOLOWorker(BaseVisionModel):
         self.load_error = None
 
         # Register with the model manager
-        model_manager.register(task_name, "yolo", model_path)
+        model_manager.register(task_name, "yolo", model_path, device=self.device)
 
     def load(self):
         self.load_error = None
@@ -93,10 +93,11 @@ class YOLOWorker(BaseVisionModel):
         if self.track:
             results = self.model.track(
                 frame, classes=self.classes, conf=self.conf,
-                tracker="bytetrack.yaml", persist=True, verbose=False,
+                tracker="bytetrack.yaml", persist=True, verbose=False, device=self.device,
             )
         else:
-            results = self.model(frame, classes=self.classes, conf=self.conf, verbose=False)
+            results = self.model(frame, classes=self.classes, conf=self.conf,
+                                 verbose=False, device=self.device)
 
         if self._names is None:
             self._names = self.model.names or {}
