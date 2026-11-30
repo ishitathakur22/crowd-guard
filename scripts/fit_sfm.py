@@ -44,11 +44,11 @@ from backend.metrics import (  # noqa: E402
 )
 from backend.models import Agent, Point  # noqa: E402
 from backend.physics import SocialForceModel  # noqa: E402
-from backend.physics_parameters import DEFAULT_SFM, SFMParameters  # noqa: E402
+from backend.physics_parameters import DEFAULT_SFM, INTERACTION_CUTOFF, SFMParameters  # noqa: E402
 from backend.rng import DEFAULT_SEED, Rng  # noqa: E402
 
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 BODY_RADIUS_M = 0.30
 EXIT_RADIUS_M = 0.50
 SEARCH_BOUNDS = {
@@ -60,10 +60,15 @@ SEARCH_BOUNDS = {
 }
 CONTACT_BOUNDS = {"k": (1000.0, 8000.0), "kappa": (1000.0, 14000.0)}
 ANGULAR_BOUNDS = {"rear_force_weight": (0.0, 1.0)}
+# At this separation, the strongest candidate retains exp(-3) of its surface
+# repulsion. The model's wider hard cutoff includes much weaker interactions.
+REPULSION_EVIDENCE_M = min(INTERACTION_CUTOFF, 2 * BODY_RADIUS_M + 3 * SEARCH_BOUNDS["B"][1])
+COINCIDENCE_LIMIT_M = 0.05
 
 
 @dataclass(frozen=True)
 class Window:
+    cut_frame: int
     people: tuple[int, ...]
     pos: np.ndarray
     vel: np.ndarray
@@ -73,8 +78,9 @@ class Window:
     confirmed_exit_times: list[float] | None
 
 
-def _prepare_scene(scene: TrajectoryScene, horizon_seconds, window_limit, seed):
-    """Seed all available tracks using only the frame at the cut and its predecessor."""
+def _prepare_scene(scene: TrajectoryScene, horizon_seconds, window_limit, seed,
+                   velocity_history_sec=0.0):
+    """Seed tracks from the cut and its predecessor, using older contiguous samples if requested."""
     steps = math.floor(horizon_seconds * scene.fps + 1e-9)
     if steps < 1:
         raise ValueError(f"{scene.scene_id}: forecast horizon is shorter than a frame")
@@ -105,6 +111,10 @@ def _prepare_scene(scene: TrajectoryScene, horizon_seconds, window_limit, seed):
         pos = np.asarray([scene.frames[frame][person] for person in people]) - origin
         prev = np.asarray([scene.frames[frame - 1][person] for person in people]) - origin
         vel = (pos - prev) / dt
+        lookback = min(velocity_history_sec, frame / scene.fps)
+        past_frames = math.floor(lookback * scene.fps + 1e-9)
+        if past_frames >= 2:
+            vel = _initialized_velocities(scene, people, frame, past_frames, vel)
         goal = _goals(pos, vel, exits, horizon_seconds)
         observations = tuple(
             {person: tuple(np.asarray(point) - origin)
@@ -116,12 +126,73 @@ def _prepare_scene(scene: TrajectoryScene, horizon_seconds, window_limit, seed):
         if scene.exit_frames is not None:
             exits_times = [(scene.exit_frames[person] - frame) * dt for person in people
                            if frame < scene.exit_frames.get(person, -1) <= frame + steps]
-        windows.append(Window(people, pos, vel, goal,
+        windows.append(Window(frame, people, pos, vel, goal,
                               np.array([draws[person] for person in people]),
                               observations, exits_times))
     if not any(any(window.observations) for window in windows):
         raise ValueError(f"{scene.scene_id}: selected cuts have no matched future samples")
     return windows
+
+
+def _initialized_velocities(scene, people, cut, past_frames, fallback):
+    """Fit a slope to each person's contiguous observed history, ending at the cut."""
+    velocities = fallback.copy()
+    for index, person in enumerate(people):
+        observed = []
+        for frame in range(cut, cut - past_frames - 1, -1):
+            point = scene.frames.get(frame, {}).get(person)
+            if point is None:
+                break
+            observed.append(point)
+        if len(observed) > 2:
+            time = -np.arange(len(observed)) / scene.fps
+            time -= time.mean()
+            displacement = np.asarray(observed) - observed[0]
+            velocities[index] = time @ displacement / (time @ time)
+    return velocities
+
+
+def _interaction_support(scene, windows):
+    """Count measured interaction opportunities in the windows used by a split."""
+    sampled_frames = set()
+    close_pairs, side_or_rear_pairs, overlapping_pairs, wall_samples = set(), set(), set(), set()
+    walls = set(scene.walls)
+    for window in windows:
+        goals = dict(zip(window.people, window.goal))
+        for step, observations in enumerate((dict(zip(window.people, window.pos)), *window.observations)):
+            if not observations:
+                continue
+            frame = window.cut_frame + step
+            sampled_frames.add(frame)
+            people = sorted(observations)
+            positions = np.asarray([observations[person] for person in people])
+            if walls:
+                for person, (x, y) in zip(people, positions.astype(int)):
+                    if any((x + dx, y + dy) in walls for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+                        wall_samples.add((frame, person))
+            src, dst = np.triu_indices(len(people), 1)
+            delta = positions[dst] - positions[src]
+            distances = np.linalg.norm(delta, axis=1)
+            close = (distances >= COINCIDENCE_LIMIT_M) & (distances <= REPULSION_EVIDENCE_M)
+            for left, right, offset, distance in zip(src[close], dst[close], delta[close], distances[close]):
+                pair = (frame, people[left], people[right])
+                close_pairs.add(pair)
+                if distance < 2 * BODY_RADIUS_M:
+                    overlapping_pairs.add(pair)
+                toward_right = goals[people[left]] - positions[left]
+                toward_left = goals[people[right]] - positions[right]
+                if ((np.linalg.norm(toward_right) > 0.1 and toward_right @ offset <= 0)
+                        or (np.linalg.norm(toward_left) > 0.1 and toward_left @ offset >= 0)):
+                    side_or_rear_pairs.add(pair)
+    return {
+        "sampled_frames": len(sampled_frames),
+        "close_pair_frames": len(close_pairs),
+        "unique_close_pairs": len({(first, second) for _, first, second in close_pairs}),
+        "side_or_rear_pair_frames": len(side_or_rear_pairs),
+        "overlapping_pair_frames": len(overlapping_pairs),
+        "verified_overlap_pair_frames": len(overlapping_pairs) if scene.contacts_measured else 0,
+        "wall_person_frames": len(wall_samples),
+    }
 
 
 def _goals(pos, vel, exits, horizon_seconds):
@@ -223,28 +294,16 @@ def _training_error(scenes, parameters):
     return sum(row["ade_m"] * row["matched_samples"] for row in totals) / count
 
 
-def _fit(scenes, seed, iterations, fit_contact, fit_angular=False):
-    bounds = SEARCH_BOUNDS | ANGULAR_BOUNDS if fit_angular else SEARCH_BOUNDS
-    if fit_contact:
-        # Contact forces cannot be separated from trajectory noise in unannotated scenes.
-        supported = any(
-            scene.contacts_measured and any(
-                len(frame) > 1 and
-                overlap_rate(np.array(list(frame.values())), np.full(len(frame), BODY_RADIUS_M)) > 0
-                for window in windows for frame in window.observations
-            )
-            for scene, windows in scenes
-        )
-        if not supported:
-            raise ValueError("contact fitting requires marked training scenes with observed contact")
-        bounds = bounds | CONTACT_BOUNDS
+def _fit(scenes, seed, iterations, requested, searched):
     cache = {DEFAULT_SFM: _training_error(scenes, DEFAULT_SFM)}
-    order = list(bounds)
+    order = list(requested)
     rng = Rng(seed).derive("fit")
     best = DEFAULT_SFM
     for iteration in range(iterations):
         for name in rng.gen.permutation(order):
-            lower, upper = bounds[name]
+            if name not in searched:
+                continue
+            lower, upper = searched[name]
             center = getattr(best, name)
             step = (upper - lower) * 0.25 * (0.68 ** iteration)
             candidates = (
@@ -259,25 +318,58 @@ def _fit(scenes, seed, iterations, fit_contact, fit_angular=False):
     return best, cache[DEFAULT_SFM], cache[best], len(cache)
 
 
+def _aggregate_held_out(reports):
+    horizons = [report["horizon_sec"] for report in reports.values()]
+    common_horizon = max(horizons) - min(horizons) <= 1e-9
+    pooled = {}
+    for model in ("default_sfm", "fitted_sfm", "constant_velocity"):
+        rows = [report[model] for report in reports.values()]
+        pooled[model] = {}
+        for metric, sample_key in (("ade_m", "matched_samples"), ("fde_m", "final_matched_tracks")):
+            count = sum(row[sample_key] for row in rows)
+            error = sum(row[metric] * row[sample_key] for row in rows if row[sample_key])
+            pooled[model].update({
+                metric: error / count if count and (metric != "fde_m" or common_horizon) else None,
+                sample_key: count,
+            })
+    return pooled
+
+
 def fit_and_evaluate(scenes, *, seed, horizon_seconds, window_limit, iterations,
-                     fit_contact=False, fit_angular=False):
-    searched = SEARCH_BOUNDS | CONTACT_BOUNDS if fit_contact else SEARCH_BOUNDS
+                     fit_contact=False, fit_angular=False, velocity_history_sec=0.0):
+    if not math.isfinite(velocity_history_sec) or velocity_history_sec < 0:
+        raise ValueError("velocity history must be nonnegative and finite")
+    requested = SEARCH_BOUNDS
     if fit_angular:
-        searched = searched | ANGULAR_BOUNDS
+        requested = requested | ANGULAR_BOUNDS
+    if fit_contact:
+        requested = requested | CONTACT_BOUNDS
     if not all(any(scene.split == split for scene in scenes) for split in ("train", "test")):
         raise ValueError("supply distinct training and held-out test scenes")
-    train = [(scene, _prepare_scene(scene, horizon_seconds, window_limit, seed))
+    train = [(scene, _prepare_scene(scene, horizon_seconds, window_limit, seed, velocity_history_sec))
              for scene in scenes if scene.split == "train"]
-    parameters, train_default, train_fit, evaluations = _fit(train, seed, iterations, fit_contact, fit_angular)
+    train_support = {scene.scene_id: _interaction_support(scene, windows) for scene, windows in train}
+    if fit_angular and not any(row["side_or_rear_pair_frames"] for row in train_support.values()):
+        raise ValueError("angular fitting requires a close side or rear neighbor in training windows")
+    if fit_contact and not any(row["verified_overlap_pair_frames"] for row in train_support.values()):
+        raise ValueError("contact fitting requires marked training scenes with observed contact")
+    searched = dict(requested)
+    fixed = {}
+    if not any(row["close_pair_frames"] or row["wall_person_frames"] for row in train_support.values()):
+        for name in ("A", "B"):
+            searched.pop(name)
+            fixed[name] = "no close pedestrian or mapped wall interaction in training windows"
+    parameters, train_default, train_fit, evaluations = _fit(train, seed, iterations, requested, searched)
     held_out = {}
     for scene in scenes:
         if scene.split != "test":
             continue
-        windows = _prepare_scene(scene, horizon_seconds, window_limit, seed)
+        windows = _prepare_scene(scene, horizon_seconds, window_limit, seed, velocity_history_sec)
         held_out[scene.scene_id] = {
             "source": scene.source,
             "horizon_sec": len(windows[0].observations) / scene.fps,
             "windows": len(windows),
+            "interaction_support": _interaction_support(scene, windows),
             "default_sfm": _score_scene(scene, windows, DEFAULT_SFM, crowd_metrics=True),
             "fitted_sfm": _score_scene(scene, windows, parameters, crowd_metrics=True),
             "constant_velocity": _score_scene(scene, windows, None, crowd_metrics=True),
@@ -286,13 +378,20 @@ def fit_and_evaluate(scenes, *, seed, horizon_seconds, window_limit, iterations,
         "parameters": asdict(parameters),
         "default_parameters": asdict(DEFAULT_SFM),
         "search_bounds": searched,
+        "fixed_parameters": fixed,
+        "training_interaction_support": train_support,
         "candidate_evaluations": evaluations,
         "train_ade_m": {"default": train_default, "fitted": train_fit},
         "held_out": held_out,
+        "held_out_aggregate": _aggregate_held_out(held_out),
+        "held_out_horizons_sec": sorted({report["horizon_sec"] for report in held_out.values()}),
         "metric_notes": {
             "body_radius_m": BODY_RADIUS_M,
             "exit_radius_m": EXIT_RADIUS_M,
             "protocol": "Open-loop forecasts seeded from tracks already visible at each cut",
+            "velocity_history_sec": velocity_history_sec,
+            "close_neighbor_evidence_m": REPULSION_EVIDENCE_M,
+            "held_out_aggregate_fde": "reported only when held-out scenes share the same effective horizon",
             "contact_parameters": "estimated" if fit_contact else "held at default",
             "rear_force_weight": "estimated" if fit_angular else "held at default",
         },
@@ -308,6 +407,8 @@ def main():
     parser.add_argument("--horizon-seconds", type=float, default=2.0)
     parser.add_argument("--window-limit", type=int, default=16, help="Maximum cuts per scene")
     parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--velocity-history-sec", type=float, default=0.0,
+                        help="Fit initial velocity to contiguous pre-cut samples within this lookback")
     parser.add_argument("--fit-contact", action="store_true")
     parser.add_argument("--fit-angular", action="store_true",
                         help="Estimate the rear social-force weight on the training scenes")
@@ -326,11 +427,12 @@ def main():
             "iterations": args.iterations,
             "fit_contact": args.fit_contact,
             "fit_angular": args.fit_angular,
+            "velocity_history_sec": args.velocity_history_sec,
         }
         provenance = {
             "version": FORMAT_VERSION,
             "options": options,
-            "scenes": [{"id": s.scene_id, "split": s.split, "source": s.source,
+            "scenes": [{"id": s.scene_id, "split": s.split, "source": s.source, "capture_group": s.capture_group,
                         "fingerprint": s.fingerprint, "observed_frames": len(s.frames),
                         "maximum_people_per_frame": max(map(len, s.frames.values()))}
                        for s in scenes],

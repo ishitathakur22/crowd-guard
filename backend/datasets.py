@@ -21,6 +21,7 @@ class TrajectoryScene:
     contacts_measured: bool
     fingerprint: str
     source: str
+    capture_group: str | None = None
 
     @property
     def grid_size(self) -> tuple[int, int]:
@@ -101,12 +102,22 @@ def _fingerprint(spec, paths):
     return digest.hexdigest()
 
 
+def _trajectory_key(fps, frames):
+    """Identify the same parsed observations regardless of CSV row order."""
+    digest = hashlib.sha256(repr(fps).encode())
+    for frame, observations in sorted(frames.items()):
+        points = [(person, (x + 0.0, y + 0.0)) for person, (x, y) in sorted(observations.items())]
+        digest.update(repr((frame, points)).encode())
+    return digest.hexdigest()
+
+
 def load_trajectory_scenes(manifest: str | Path) -> list[TrajectoryScene]:
     """Resolve relative data paths beside a metre-space, scene-split manifest.
 
     Coordinates in both trajectories and exits use the manifest bounds' coordinate
     frame. Optional wall_cells use integer one-metre cell indices from bounds' lower
     corner. Frame numbers may start anywhere and must use the declared effective fps.
+    Declare the same capture_group for scenes cut from the same underlying recording.
     """
     manifest = Path(manifest).resolve()
     data = json.loads(manifest.read_text(encoding="utf-8-sig"))
@@ -118,6 +129,8 @@ def load_trajectory_scenes(manifest: str | Path) -> list[TrajectoryScene]:
     scenes = []
     ids = set()
     files = set()
+    trajectory_splits = {}
+    group_splits = {}
     for spec in data["scenes"]:
         try:
             scene_id = spec["id"]
@@ -129,6 +142,13 @@ def load_trajectory_scenes(manifest: str | Path) -> list[TrajectoryScene]:
             source = spec["source"]
             if not isinstance(source, str) or not source.strip():
                 raise ValueError("source must identify the dataset and scene")
+            capture_group = spec.get("capture_group")
+            if capture_group is not None:
+                if not isinstance(capture_group, str) or not capture_group.strip():
+                    raise ValueError("capture_group must identify a recording or venue")
+                capture_group = capture_group.strip()
+                if group_splits.setdefault(capture_group, split) != split:
+                    raise ValueError(f"capture_group {capture_group!r} spans train and held-out scenes")
             fps = float(spec["fps"])
             if not math.isfinite(fps) or fps <= 0:
                 raise ValueError("fps must be positive and finite")
@@ -156,6 +176,9 @@ def load_trajectory_scenes(manifest: str | Path) -> list[TrajectoryScene]:
             if event_path is not None and not exits:
                 raise ValueError("exit events require mapped exit locations")
             frames = _read_frames(path, bounds)
+            trajectory_key = _trajectory_key(fps, frames)
+            if trajectory_splits.setdefault(trajectory_key, split) != split:
+                raise ValueError("duplicate trajectory observations span train and held-out scenes")
             events = _read_exits(event_path, frames)
             paths = (path,) if event_path is None else (path, event_path)
             scenes.append(TrajectoryScene(
@@ -170,6 +193,7 @@ def load_trajectory_scenes(manifest: str | Path) -> list[TrajectoryScene]:
                 contacts_measured=contacts_measured,
                 fingerprint=_fingerprint(spec, paths),
                 source=source,
+                capture_group=capture_group,
             ))
             files.add(path)
             ids.add(scene_id)

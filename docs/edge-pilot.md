@@ -63,6 +63,8 @@ An approved external capture adapter can send person foot positions in venue gri
 
 ## Export evaluation inputs
 
+Use the Phase 2 manifest and replay runner for a single report with calibrated counts, gate coverage, forecast comparisons, and input hashes. Use the HERMES workflow when a measured venue clip is unavailable. [Pilot inputs and commands](phase2-inputs.md) · [Public benchmark](phase2-public.md) · [Edge readiness check](phase2-edge.md)
+
 Run the export with the edge environment active. Keep input footage, tracking exports and independent annotations in the approved trial directory.
 
 ```bash

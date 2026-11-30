@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 import time
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from hashlib import file_digest
 from math import isfinite
 from pathlib import Path
@@ -27,7 +27,8 @@ def fingerprint(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def load_frames(path, *, expected_camera=None, expected_calibration_sha256=None, provenance=None):
+def load_frames(path, *, expected_camera=None, expected_calibration_sha256=None,
+                expected_video_sha256=None, provenance=None):
     """Read increasing media timestamps and metre-grid positions from JSONL."""
     frames = {}
     source = None
@@ -36,27 +37,38 @@ def load_frames(path, *, expected_camera=None, expected_calibration_sha256=None,
             if not line.strip():
                 continue
             entry = json.loads(line)
-            camera = entry.get("camera_id")
-            revision = entry.get("calibration_sha256")
-            if frames and source != (camera, revision):
-                raise ValueError(f"{path} contains multiple cameras or calibrations")
-            source = (camera, revision)
-            timestamp = float(entry["timestamp_sec"])
+            if not isinstance(entry, dict) or not isinstance(entry.get("people"), list):
+                raise ValueError(f"{path} needs a frame object with a people array")
+            identifiers = entry.get("camera_id"), entry.get("calibration_sha256"), entry.get("video_sha256")
+            if frames and source != identifiers:
+                raise ValueError(f"{path} contains multiple cameras, calibrations or videos")
+            source = identifiers
+            try:
+                timestamp = float(entry["timestamp_sec"])
+                people = tuple(ObservationPerson(**person) for person in entry["people"])
+                valid = all(isfinite(p.x) and isfinite(p.y)
+                            and (p.track_id is None or type(p.track_id) in (str, int)) for p in people)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"{path} contains an invalid timestamp or person record") from exc
             if not isfinite(timestamp) or timestamp < 0 or (frames and timestamp <= next(reversed(frames))):
                 raise ValueError(f"{path} needs finite, increasing timestamps in seconds")
-            people = tuple(ObservationPerson(**person) for person in entry["people"])
-            if not all(isfinite(p.x) and isfinite(p.y) for p in people):
-                raise ValueError(f"{path} has non-finite positions at {timestamp}")
+            if not valid:
+                raise ValueError(f"{path} has an invalid position or track ID at {timestamp}")
             frames[timestamp] = people
     if not frames:
         raise ValueError(f"{path} contains no frames")
-    if expected_calibration_sha256 is not None and source != (None, None):
-        if source != (expected_camera, expected_calibration_sha256):
+    if expected_calibration_sha256 is not None and source[:2] != (None, None):
+        if source[:2] != (expected_camera, expected_calibration_sha256):
             raise ValueError(f"{path} was exported with a different camera calibration")
+    if expected_video_sha256 is not None and source[2] != expected_video_sha256:
+        raise ValueError(f"{path} needs the matching video fingerprint for this clip")
     if provenance is not None:
-        provenance.update(camera_id=source[0], calibration_sha256=source[1],
-                          calibration_verified=expected_calibration_sha256 is not None
-                          and source == (expected_camera, expected_calibration_sha256))
+        provenance.update(
+            camera_id=source[0], calibration_sha256=source[1], video_sha256=source[2],
+            calibration_verified=expected_calibration_sha256 is not None
+            and source[:2] == (expected_camera, expected_calibration_sha256),
+            video_verified=expected_video_sha256 is not None and source[2] == expected_video_sha256,
+        )
     return frames
 
 
@@ -74,6 +86,64 @@ def count_grid(people, coverage):
     for person in covered_people(people, coverage):
         counts[int(person.y), int(person.x)] += 1
     return counts
+
+
+def load_manual_headcounts(path):
+    """Load independent totals in the calibrated visible footprint."""
+    entries = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("manual headcounts must be a nonempty JSON list")
+    samples = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("each manual headcount must contain timestamp_sec and people")
+        timestamp = entry.get("timestamp_sec")
+        count = entry.get("people")
+        if (type(timestamp) not in (int, float) or not isfinite(timestamp) or timestamp < 0
+                or type(count) is not int or count < 0):
+            raise ValueError("manual headcounts require finite timestamps and nonnegative integer counts")
+        if timestamp in samples:
+            raise ValueError(f"duplicate manual headcount at {timestamp}s")
+        samples[float(timestamp)] = count
+    return tuple({"timestamp_sec": timestamp, "people": count} for timestamp, count in sorted(samples.items()))
+
+
+def score_manual_headcounts(venue, camera_frames, polygon, headcounts, tolerance):
+    """Pair timestamps for count validation without needing foot-point labels."""
+    if not isfinite(tolerance) or tolerance < 0:
+        raise ValueError("headcount tolerance must be finite and nonnegative")
+    coverage = rasterize_coverage(polygon, venue.width, venue.height)
+    coverage &= np.asarray(venue.grid()) != CellType.WALL.value
+    times = sorted(camera_frames)
+    rows, unmatched = [], []
+    counts_by_time = {}
+    for entry in headcounts:
+        timestamp = entry["timestamp_sec"]
+        match = nearest_timestamp(times, timestamp, tolerance)
+        if match is None:
+            unmatched.append(timestamp)
+            continue
+        if match not in counts_by_time:
+            counts_by_time[match] = sum(1 for _ in covered_people(camera_frames[match], coverage))
+        detected = counts_by_time[match]
+        error = detected - entry["people"]
+        rows.append({
+            "timestamp_sec": timestamp,
+            "detector_timestamp_sec": match,
+            "detected_people": detected,
+            "manual_people": entry["people"],
+            "error_people": error,
+            "absolute_error_people": abs(error),
+        })
+    return {
+        "requested_samples": len(rows) + len(unmatched),
+        "paired_samples": len(rows),
+        "distinct_detector_frames": len(counts_by_time),
+        "mae_people": float(np.mean([row["absolute_error_people"] for row in rows])) if rows else None,
+        "mean_bias_people": float(np.mean([row["error_people"] for row in rows])) if rows else None,
+        "unmatched_timestamps_sec": unmatched,
+        "samples": rows,
+    }
 
 
 def count_gate_crossings(frames, venue, start, end, max_gap_sec):
@@ -98,6 +168,66 @@ def count_gate_crossings(frames, venue, start, end, max_gap_sec):
                             counts[gate.gate_id] += 1
         previous.update({track_id: (timestamp, point) for track_id, point in current.items()})
     return counts
+
+
+def score_gate_count_windows(frames, venue, windows, max_gap_sec, *,
+                             arrivals=None, coverage_contains=None):
+    """Compare independent gate tallies where the replay supports tracking."""
+    if not isfinite(max_gap_sec) or max_gap_sec <= 0:
+        raise ValueError("max gate track gap must be positive and finite")
+    times = sorted(frames)
+    gates = {gate.gate_id: gate for gate in venue.gates}
+    visibility = {}
+    rows = []
+    for entry in windows:
+        start, end = entry["start_sec"], entry["end_sec"]
+        gate_id = entry["gate_id"]
+        if not 0 <= start < end or not isfinite(end):
+            raise ValueError("gate count windows require finite ordered times")
+        if gate_id not in gates:
+            raise ValueError(f"unknown gate in count window: {gate_id}")
+        if coverage_contains is not None and gate_id not in visibility:
+            left, right = gates[gate_id].line
+            visible = coverage_contains(*left) and coverage_contains(*right)
+            if visible:
+                segments = max(1, int(np.ceil(2 * np.linalg.norm(np.subtract(right, left)))))
+                visible = all(coverage_contains(*point)
+                              for point in np.linspace(left, right, segments + 1)[1:-1])
+            visibility[gate_id] = visible
+        first = max(0, bisect_right(times, start) - 1)
+        last = min(len(times) - 1, bisect_left(times, end))
+        samples = times[first:last + 1]
+        expected = None
+        untracked = None
+        if arrivals is not None:
+            expected = arrivals.expected_by_gate(start, end - start).get(gate_id)
+        if visibility.get(gate_id) is False:
+            status, detected = "gate_outside_coverage", None
+        elif (len(samples) < 2 or samples[0] - start > max_gap_sec
+                or end - samples[-1] > max_gap_sec
+                or any(b - a > max_gap_sec for a, b in zip(samples, samples[1:]))):
+            status, detected = "missing_frame_coverage", None
+        else:
+            relevant = {stamp: frames[stamp] for stamp in samples}
+            tracked = untracked = 0
+            for people in relevant.values():
+                for person in people:
+                    if person.track_id is None:
+                        untracked += 1
+                    else:
+                        tracked += 1
+            if untracked and not tracked:
+                status, detected = "missing_track_ids", None
+            else:
+                status = "partial_tracking" if untracked else "scored"
+                detected = count_gate_crossings(relevant, venue, start, end, max_gap_sec)[gate_id]
+        rows.append({
+            **entry, "status": status, "matched_frames": len(samples),
+            "untracked_person_samples": untracked,
+            "detected": detected, "profile_expected": expected,
+            "absolute_error_people": abs(detected - entry["count"]) if status == "scored" else None,
+        })
+    return rows
 
 
 def _score(predicted, actual, current_truth, coverage, neighborhood):
@@ -318,13 +448,9 @@ def main():
     report["inputs_sha256"] = {name: fingerprint(path) for name, path in inputs.items() if path}
     if args.gate_counts:
         windows = json.loads(args.gate_counts.read_text(encoding="utf-8"))
-        report["gate_crossings"] = []
-        for entry in windows:
-            start, end = entry["start_sec"], entry["end_sec"]
-            gate = entry["gate_id"]
-            detected = count_gate_crossings(frames, venue, start, end, args.max_track_gap)[gate]
-            expected = arrivals.expected_by_gate(start, end - start).get(gate) if arrivals else None
-            report["gate_crossings"].append({**entry, "detected": detected, "profile_expected": expected})
+        report["gate_crossings"] = score_gate_count_windows(
+            frames, venue, windows, args.max_track_gap, arrivals=arrivals
+        )
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 

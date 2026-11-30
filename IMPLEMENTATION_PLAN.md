@@ -6,6 +6,14 @@
 
 ## Implementation status
 
+### Phase 2 public benchmark and replay
+
+- The pilot preflight validates the camera geometry, independent calibration check points, clip dimensions and input timelines. The runner checks clip and calibration provenance, uses detector frames available by each forecast cut, and compares the forecast with persistence where spatial annotations support it.
+- Manual headcounts are enough to run occupancy validation. Gate tallies and spatial forecast validation are available when their reference data are supplied. Missing frames, partially tracked windows and out-of-coverage gates have explicit statuses.
+- The HERMES adapter produces whole-run motion validation inputs from published trajectories and media-time spatial annotations for a matching calibrated replay. The archive download host could not be resolved from the execution environment. Public-archive accuracy scores require the original files. [Public benchmark workflow](docs/phase2-public.md)
+- The supplied Zenodo 1054017 ZIP enabled a measured four-run bottleneck benchmark. Pooled two-second held-out ADE was 0.596 m for default physics, 0.316 m for fitted physics and 0.213 m for constant velocity. The fitted profile is for offline comparison. [Measured results and reproduction commands](docs/phase2-public.md#measured-results)
+- The trajectory fitter checks interaction support in the training set and rejects duplicated observations or shared capture groups across the split. The edge audit verifies local checkpoints, interpreter packages, CUDA and ByteTrack separately. [Trajectory protocol](docs/phase2-trajectories.md) · [Edge audit](docs/phase2-edge.md)
+
 ### Recalibration follow-up
 
 - The controlled speed–density fit selected `B=0.18` m and rear social-force weight `0.75`. On the two held-out corridor simulations, RMSE against Weidmann fell from 0.425 to 0.062 m/s and from 0.411 to 0.091 m/s. The original transient diagnostic still exposes the legacy default's 0.012 m/s speed drop against the 0.409 m/s reference. Use the corridor candidate for offline evaluation.

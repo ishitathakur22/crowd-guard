@@ -8,7 +8,10 @@ from backend.ingress import MeasuredGateArrivals
 from backend.metrics import displacement_errors, exit_time_curve, nearest_neighbor_distances, overlap_rate
 from backend.observations import ObservationFrame, ObservationPerson, rasterize_coverage
 from backend.venue import VenueLayout
-from scripts.eval_venue import count_gate_crossings, evaluate, load_frames, score_advisories
+from scripts.eval_venue import (
+    count_gate_crossings, evaluate, load_frames, load_manual_headcounts, score_advisories,
+    score_gate_count_windows, score_manual_headcounts,
+)
 
 
 @pytest.fixture
@@ -119,3 +122,66 @@ def test_advisory_lead_time_requires_reference_coverage():
     assert matched["lead_time_sec"] == 60 and matched["outcome"] == "matched"
     assert unknown["outcome"] == "insufficient_reference"
     assert score_advisories(alerts, mask, truth, fully_sampled=True)[1]["outcome"] == "false_alert"
+
+
+def test_manual_headcounts_match_timestamps_and_only_count_visible_people(venue, tmp_path):
+    path = tmp_path / "headcounts.json"
+    path.write_text(json.dumps([
+        {"timestamp_sec": 3, "people": 2},
+        {"timestamp_sec": 1.09, "people": 0},
+        {"timestamp_sec": 2, "people": 2},
+    ]), encoding="utf-8")
+    counts = load_manual_headcounts(path)
+    camera = {
+        1.1: (),
+        2.0: (ObservationPerson(2, 2, "same"), ObservationPerson(2, 2, "same"),
+              ObservationPerson(3, 0), ObservationPerson(7, 3)),
+    }
+    polygon = ((0, 0), (6, 0), (6, 5), (0, 5))
+    report = score_manual_headcounts(venue, camera, polygon, counts, 0.15)
+    assert report["paired_samples"] == report["distinct_detector_frames"] == 2
+    assert report["unmatched_timestamps_sec"] == [3]
+    assert report["samples"][0]["detected_people"] == 0
+    assert report["samples"][1]["detected_people"] == 1
+    assert report["mae_people"] == 0.5
+    assert report["mean_bias_people"] == -0.5
+
+
+@pytest.mark.parametrize("rows", [
+    [{"timestamp_sec": 0, "people": True}],
+    [{"timestamp_sec": -1, "people": 0}],
+    [{"timestamp_sec": 1, "people": 0}, {"timestamp_sec": 1.0, "people": 0}],
+])
+def test_invalid_manual_headcount_records_are_rejected(tmp_path, rows):
+    path = tmp_path / "headcounts.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_manual_headcounts(path)
+
+
+def test_gate_validation_distinguishes_empty_frames_from_missing_tracks_or_coverage(venue):
+    window = {"gate_id": "north", "start_sec": 0.2, "end_sec": 1.2, "count": 1}
+    tracked = {
+        0: (ObservationPerson(0.5, 1, "crossing"),),
+        0.5: (ObservationPerson(1.25, 1, "crossing"),),
+        1.0: (), 1.5: (),
+    }
+    row, = score_gate_count_windows(tracked, venue, [window], 0.51)
+    assert row["status"] == "scored" and row["detected"] == 1
+    empty, = score_gate_count_windows(dict.fromkeys(tracked, ()), venue, [window], 0.51)
+    assert empty["status"] == "scored" and empty["detected"] == 0
+    untracked, = score_gate_count_windows(
+        {**dict.fromkeys(tracked, ()), 0.5: (ObservationPerson(1, 1),)}, venue, [window], 0.51
+    )
+    assert untracked["status"] == "missing_track_ids" and untracked["detected"] is None
+    partial, = score_gate_count_windows(
+        {**tracked, 1.0: (ObservationPerson(1, 1),)}, venue, [window], 0.51
+    )
+    assert partial["status"] == "partial_tracking" and partial["detected"] == 1
+    assert partial["untracked_person_samples"] == 1 and partial["absolute_error_people"] is None
+    sparse, = score_gate_count_windows({0: (), 1.5: ()}, venue, [window], 0.51)
+    assert sparse["status"] == "missing_frame_coverage" and sparse["absolute_error_people"] is None
+    outside, = score_gate_count_windows(
+        tracked, venue, [window], 0.51, coverage_contains=lambda x, y: x >= 2
+    )
+    assert outside["status"] == "gate_outside_coverage" and outside["detected"] is None

@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from dataclasses import asdict
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -36,6 +36,8 @@ async def export_observations(video, calibration_path, weights, output):
         status = pipeline.initialize()
         if not status["loaded"]:
             raise RuntimeError(status["unavailable"]["crowd"])
+        with Path(video).open("rb") as stream:
+            video_sha256 = file_digest(stream, "sha256").hexdigest()
         capture = await pipeline.open_capture(str(video))
         if capture is None:
             raise ValueError(f"Video could not be opened: {video}")
@@ -45,6 +47,7 @@ async def export_observations(video, calibration_path, weights, output):
                 "timestamp_sec": frame.captured_at,
                 "camera_id": frame.camera_id,
                 "calibration_sha256": calibration_sha256,
+                "video_sha256": video_sha256,
                 "people": [asdict(person) for person in frame.people],
             }, allow_nan=False) + "\n")
 

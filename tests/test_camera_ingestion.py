@@ -224,14 +224,17 @@ def test_offline_export_reuses_calibrated_frames(camera, monkeypatch, tmp_path):
     monkeypatch.setattr(camera, "initialize", lambda: {"loaded": True})
     monkeypatch.setattr(export_vision, "VisionPipeline", lambda **kwargs: camera)
     output = StringIO()
+    video = tmp_path / "fixture.mp4"
+    video.write_bytes(b"fixture recording")
     asyncio.run(export_vision.export_observations(
-        tmp_path / "fixture.mp4", camera.CALIBRATION_FILE, tmp_path / "fixture.pt", output,
+        video, camera.CALIBRATION_FILE, tmp_path / "fixture.pt", output,
     ))
     first, second = map(json.loads, output.getvalue().splitlines())
     assert [first["timestamp_sec"], second["timestamp_sec"]] == [0, 0.04]
     assert first["camera_id"] == "west" and second["camera_id"] == "west"
     assert first["calibration_sha256"] == sha256(camera.CALIBRATION_FILE.read_bytes()).hexdigest()
     assert second["calibration_sha256"] == first["calibration_sha256"]
+    assert first["video_sha256"] == second["video_sha256"] == sha256(video.read_bytes()).hexdigest()
     assert first["people"][0]["track_id"] == "p1"
     assert second["people"] == []
 

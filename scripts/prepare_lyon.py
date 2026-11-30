@@ -80,6 +80,7 @@ def prepare_manifest(input_dir, output_dir, *, excerpts=False):
             "id": site.lower(),
             "split": split,
             "source": f"Lyon/{site} ({suffix}), {RECORD_URL}",
+            "capture_group": f"lyon/{site.lower()}",
             "source_sha256": source_hash,
             "source_rows": len(tracks),
             "observed_frames": len(people_per_frame),
