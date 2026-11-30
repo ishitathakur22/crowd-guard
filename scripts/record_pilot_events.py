@@ -117,12 +117,16 @@ def _event_signature(pilot_state):
     return observation, pilot_state["forecast_available"], pilot_state["forecast_source"], warnings, gates
 
 
-def record_pilot_events(output, *, port, duration):
+def record_pilot_events(output, *, port, duration, sample_interval_sec=None):
+    if sample_interval_sec is not None and (not finite_number(sample_interval_sec) or sample_interval_sec <= 0):
+        raise ValueError("sample interval must be finite and positive")
     count = 0
     previous = None
+    last_capture_at = None
     with (output.open("x", encoding="utf-8", newline="\n") as stream,
           open_dashboard_websocket(port) as websocket):
         started_at = monotonic()
+        next_sample_at = started_at
         deadline = started_at + duration
         while (remaining := deadline - monotonic()) > 0:
             try:
@@ -139,9 +143,17 @@ def record_pilot_events(output, *, port, duration):
             if pilot_state is None:
                 continue
             signature = _event_signature(pilot_state)
-            if signature == previous:
+            observation = pilot_state["observation"]
+            capture_at = (observation["captured_at"] if observation["status"] == "fresh"
+                          and observation["observed_count"] is not None and observation["covered_cells"] else None)
+            sample_due = (sample_interval_sec is not None and received_at >= next_sample_at
+                          and capture_at is not None and capture_at != last_capture_at)
+            if signature == previous and not sample_due:
                 continue
             previous = signature
+            last_capture_at = capture_at
+            if sample_interval_sec is not None:
+                next_sample_at = received_at + sample_interval_sec
             event = {"recorded_at_unix_sec": time(), "elapsed_sec": received_at - started_at, **pilot_state}
             stream.write(json.dumps(event, allow_nan=False) + "\n")
             count += 1
@@ -152,6 +164,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8001, help="local CrowdGuard port (default: 8001)")
     parser.add_argument("--duration-sec", type=float, required=True, help="recording duration in seconds")
+    parser.add_argument("--sample-interval-sec", type=float, help="also save fresh headcounts at this interval")
     parser.add_argument("--out", type=Path, required=True, help="new event JSONL file")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
@@ -159,7 +172,8 @@ def main():
     if not finite_number(args.duration_sec) or args.duration_sec <= 0:
         parser.error("--duration-sec must be finite and positive")
     try:
-        count = record_pilot_events(args.out, port=args.port, duration=args.duration_sec)
+        count = record_pilot_events(args.out, port=args.port, duration=args.duration_sec,
+                                    sample_interval_sec=args.sample_interval_sec)
     except (OSError, ValueError, WebSocketException) as exc:
         parser.exit(1, f"Recording stopped. {exc}\n")
     except KeyboardInterrupt:

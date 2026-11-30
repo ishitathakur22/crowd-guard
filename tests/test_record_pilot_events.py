@@ -125,6 +125,34 @@ def test_record_rejects_non_shadow_mode(tmp_path, monkeypatch):
     assert output.read_bytes() == b""
 
 
+def test_periodic_headcounts_require_a_new_fresh_capture_and_keep_transitions(tmp_path, monkeypatch):
+    first = sample_update()
+    second = deepcopy(first)
+    second["state"]["observation"].update(captured_at=1_780_000_001.5, observed_count=0)
+    changed_advice = deepcopy(second)
+    changed_advice["state"]["forecast_warnings"][0]["divert_pct"] = 30
+    stale = deepcopy(changed_advice)
+    stale["state"]["observation"].update(status="stale", captured_at=1_780_000_003, observed_count=8)
+    FakeDashboard(monkeypatch, [first, first, first, second, changed_advice, changed_advice, stale, stale, stale])
+    output = tmp_path / "sampled-events.jsonl"
+
+    assert record_pilot_events.record_pilot_events(output, port=8001, duration=3, sample_interval_sec=0.5) == 4
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [row["elapsed_sec"] for row in rows] == [0.25, 1, 1.25, 1.75]
+    assert rows[1]["observation"]["observed_count"] == 0
+    assert rows[2]["forecast_warnings"][0]["divert_pct"] == 30
+    assert rows[3]["observation"]["status"] == "stale"
+    assert set(rows[0]) == set(rows[1])
+
+
+@pytest.mark.parametrize("interval", [0, -1, float("nan"), float("inf")])
+def test_invalid_sampling_interval_creates_no_file(tmp_path, interval):
+    output = tmp_path / "events.jsonl"
+    with pytest.raises(ValueError, match="sample interval must be finite and positive"):
+        record_pilot_events.record_pilot_events(output, port=8001, duration=1, sample_interval_sec=interval)
+    assert not output.exists()
+
+
 def test_record_refuses_to_replace_existing_output(tmp_path, monkeypatch):
     output = tmp_path / "previous.jsonl"
     output.write_bytes(b"previous log\n")

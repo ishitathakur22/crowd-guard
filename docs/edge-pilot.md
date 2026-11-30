@@ -30,6 +30,8 @@ Use `/ready` for the Render health check. It returns HTTP 503 during startup, af
 
 For concurrent fixed cameras, configure a registry and run one calibrated publisher per view. [Multi-camera shadow mode](multi-camera.md)
 
+Before starting a registry pilot, check the configured cameras against the agreed calibration error limit and review coverage at the gates where staff will count crossings. [Pilot setup check](pilot-setup-check.md)
+
 1. Confirm the venue’s permission to process footage and record who can view clips, calibration files, observations, and logs. Set retention and deletion periods for each. Keep actual venue data in approved edge storage outside the checkout. Use a synthetic source to test startup and ingest until this is in place.
 2. Provision the edge profile from the repository root. On Windows run `setup.bat --cuda` or `setup.bat --cpu`. On macOS or Linux run `./setup.sh --vision`, or use `./setup.sh --cuda` on Linux for the CUDA 12.8 profile. Keep a record of the device, resolved dependencies and detector checkpoint hashes. The default edge setup installs the two detectors. VLM experiments require separate provisioning.
 3. Configure the measured floor plan and gate rates with `CROWD_VENUE_LAYOUT` and `CROWD_GATE_ARRIVALS`. Set `CROWDGUARD_CALIBRATION_PATH` to a JSON file in approved local storage. Use the calibration steps below before starting observation.
