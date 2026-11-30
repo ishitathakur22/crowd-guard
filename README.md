@@ -123,6 +123,7 @@ http://localhost:8001/static/index.html
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `ENABLE_VISION` | `1` | Set to `0`, `false`, or `no` to disable the YOLO vision stack (simulation-only mode). |
+| `CROWD_VISION_DEVICE` | `auto` | Choose the first visible CUDA device when available, or CPU otherwise. Set `cpu` or a CUDA ordinal such as `cuda:1` to override YOLO placement. |
 | `CROWD_SEED` | `1337` | Integer RNG seed controlling all derived simulation, physics, and ingress substreams. |
 | `CROWDGUARD_PILOT` | `0` | Set to `1` for the observation-only venue pilot. |
 | `CROWDGUARD_VISION_TOKEN` | Unset | Bearer token for external observation ingestion. Keep the value outside the repository. |
