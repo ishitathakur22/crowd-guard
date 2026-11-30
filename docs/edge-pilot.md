@@ -84,6 +84,8 @@ The observations command exports media timestamps and calibrated person position
 
 ## Review and recovery
 
+Record shadow advisories, coverage changes and camera fallback from the local dashboard and align them with staff notes. [Pilot event recording](pilot-event-recording.md)
+
 The Vision Capture panel and `/api/vision/status` report processed frames, failed reads, reconnect attempts and successful reopens, and the age of the last processed frame. Counts accumulate across reconnects and reset for a new capture run or replay clip. Processing p95 uses up to 120 recent observations. For a live camera, the clock starts when OpenCV hands the decoded frame to CrowdGuard and ends when the observation is ready. For paced replay, it starts at the scheduled media time. Measure full camera-to-dashboard latency and hardware frame drops separately during the field test.
 
 | Situation | Operator and engineering check |

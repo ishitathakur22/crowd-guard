@@ -1,6 +1,7 @@
 """Export venue tracking snapshots from a local CrowdGuard dashboard."""
 
 import argparse
+from contextlib import contextmanager
 import json
 from math import inf, isfinite, nextafter
 from pathlib import Path
@@ -57,39 +58,45 @@ def extract_prediction(message, last_sequence):
     return sequence, {"camera_timestamps_sec": camera_timestamps, "people": people}
 
 
-def record_predictions(output, *, port, duration):
+@contextmanager
+def open_dashboard_websocket(port):
     host = "127.0.0.1"
+    # A preconnected loopback socket also prevents WebSocket redirects.
+    with socket.create_connection((host, port), timeout=5) as transport:
+        with connect(f"ws://{host}:{port}/ws", sock=transport, proxy=None,
+                     legacy=False, open_timeout=5, close_timeout=2) as websocket:
+            yield websocket
+
+
+def record_predictions(output, *, port, duration):
     written = 0
     last_sequence = -1
     last_timestamp = -inf
     first_received = None
-    with output.open("x", encoding="utf-8", newline="\n") as stream:
-        # A preconnected loopback socket also prevents WebSocket redirects.
-        with socket.create_connection((host, port), timeout=5) as transport:
-            with connect(f"ws://{host}:{port}/ws", sock=transport, proxy=None,
-                         legacy=False, open_timeout=5, close_timeout=2) as websocket:
-                deadline = monotonic() + duration
-                while (remaining := deadline - monotonic()) > 0:
-                    try:
-                        raw = websocket.recv(timeout=min(remaining, 1.0))
-                    except TimeoutError:
-                        continue
-                    received = monotonic()
-                    if received > deadline:
-                        break
-                    try:
-                        result = extract_prediction(json.loads(raw), last_sequence)
-                    except (KeyError, TypeError, AttributeError) as exc:
-                        raise ValueError("malformed CrowdGuard state update") from exc
-                    if result is None:
-                        continue
-                    last_sequence, prediction = result
-                    if first_received is None:
-                        first_received = received
-                    timestamp = max(received - first_received, nextafter(last_timestamp, inf))
-                    stream.write(json.dumps({"timestamp_sec": timestamp, **prediction}, allow_nan=False) + "\n")
-                    last_timestamp = timestamp
-                    written += 1
+    with (output.open("x", encoding="utf-8", newline="\n") as stream,
+          open_dashboard_websocket(port) as websocket):
+        deadline = monotonic() + duration
+        while (remaining := deadline - monotonic()) > 0:
+            try:
+                raw = websocket.recv(timeout=min(remaining, 1.0))
+            except TimeoutError:
+                continue
+            received = monotonic()
+            if received > deadline:
+                break
+            try:
+                result = extract_prediction(json.loads(raw), last_sequence)
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise ValueError("malformed CrowdGuard state update") from exc
+            if result is None:
+                continue
+            last_sequence, prediction = result
+            if first_received is None:
+                first_received = received
+            timestamp = max(received - first_received, nextafter(last_timestamp, inf))
+            stream.write(json.dumps({"timestamp_sec": timestamp, **prediction}, allow_nan=False) + "\n")
+            last_timestamp = timestamp
+            written += 1
     return written
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..observations import rasterize_coverage
+from ..observations import coverage_contains, rasterize_coverage
 from .calibration import CameraCalibration
 
 
@@ -78,8 +78,8 @@ class CameraRegistry:
             for priority, calibration in enumerate(self._calibrations.values(), start=1)
         ]
 
-    def coverage_summary(self, walkable) -> dict:
-        """Describe overlap and shared walkable edges on the calibrated venue grid."""
+    def coverage_summary(self, walkable, *, gates=()) -> dict:
+        """Describe walkable camera coverage and visibility around counting gates."""
         mask = np.asarray(walkable)
         grid_shapes = {
             (camera.aggregator.grid_height, camera.aggregator.grid_width)
@@ -125,4 +125,28 @@ class CameraRegistry:
                 for status in self.status()
             ],
             "pairs": pairs,
+            "gates": self._gate_coverage(gates, views, (width, height)),
         }
+
+    def _gate_coverage(self, gates, views, grid_size):
+        report = []
+        for gate in gates:
+            points = gate.crossing_check_points(grid_size)
+            covering = []
+            union_covers = False
+            if points:
+                x, y = np.asarray(points).T
+                cells = (y.astype(int), x.astype(int))
+                union = np.zeros(len(points), dtype=bool)
+                for camera_id, view in views.items():
+                    visible = view[cells] & coverage_contains(self._calibrations[camera_id].coverage, x, y)
+                    union |= visible
+                    if visible.all():
+                        covering.append(camera_id)
+                union_covers = bool(union.all())
+            report.append({
+                "gate_id": gate.gate_id,
+                "cameras_covering_crossing": covering,
+                "union_covers_crossing": union_covers,
+            })
+        return report

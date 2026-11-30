@@ -9,6 +9,7 @@ pytest.importorskip("cv2")
 
 from backend.vision.calibration import CameraCalibration
 from backend.vision.registry import CameraRegistry
+from backend.venue import VenueLayout
 
 
 GRID = (10, 6)
@@ -133,3 +134,26 @@ def test_coverage_summary_rejects_mask_with_incorrect_grid_or_type(tmp_path):
     for mask in (np.ones(GRID, dtype=bool), np.ones((GRID[1], GRID[0]))):
         with pytest.raises(ValueError, match="boolean array matching the calibrated venue grid"):
             registry.coverage_summary(mask)
+
+
+def test_gate_coverage_distinguishes_one_camera_union_and_blocked_crossings(tmp_path):
+    _write(tmp_path / "west.json", _calibration("west", right=5))
+    _write(tmp_path / "east.json", _calibration("east", left=5))
+    registry = CameraRegistry.load(_write(tmp_path / "cameras.json", {
+        "cameras": ["west.json", "east.json"],
+    }), GRID)
+    venue = VenueLayout.from_dict({
+        "width": 10, "height": 6, "exits": [[9, 4]],
+        "gates": [{"id": gate_id, "position": [x, 2], "line": [[x, 1], [x, 3]], "inward": [1, 0]}
+                  for gate_id, x in (("interior", 2), ("seam", 5), ("edge", 0))],
+    })
+    walkable = np.ones((GRID[1], GRID[0]), dtype=bool)
+    assert registry.coverage_summary(walkable, gates=venue.gates)["gates"] == [
+        {"gate_id": "interior", "cameras_covering_crossing": ["west"], "union_covers_crossing": True},
+        {"gate_id": "seam", "cameras_covering_crossing": [], "union_covers_crossing": True},
+        {"gate_id": "edge", "cameras_covering_crossing": [], "union_covers_crossing": False},
+    ]
+
+    walkable[2, 4] = False
+    seam = registry.coverage_summary(walkable, gates=venue.gates)["gates"][1]
+    assert seam == {"gate_id": "seam", "cameras_covering_crossing": [], "union_covers_crossing": False}

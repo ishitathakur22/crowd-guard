@@ -25,6 +25,8 @@ Registry mode enables shadow mode and runs without loading detector weights on t
 
 Check the registry geometry before starting the publishers. The command and `/api/vision/calibration` report covered and uncovered walkable cells, plus overlap or shared edges for each pair of views. Gaps in coverage describe the grid and guide where to place test crossings.
 
+The `gates` list shows which cameras cover each counting line and the floor half a metre to either side. `union_covers_crossing` is true when the combined views cover all sampled points. An empty `cameras_covering_crossing` list with a covered union identifies a crossing that depends on a handoff. Confirm its count against independent tallies during the pilot.
+
 ```powershell
 .\.venv\Scripts\python.exe scripts/check_camera_registry.py --venue C:\pilot\venue.json --registry C:\pilot\cameras.json
 ```

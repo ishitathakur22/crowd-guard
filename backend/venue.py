@@ -2,10 +2,14 @@
 
 import json
 from dataclasses import dataclass
-from math import hypot, isfinite
+from math import ceil, hypot, isfinite
 from pathlib import Path
 
 from .models import CellType
+
+
+GATE_COVERAGE_MARGIN_M = 0.5
+GATE_COVERAGE_SPACING_M = 0.5
 
 
 def _point(raw):
@@ -21,6 +25,24 @@ class VenueGate:
     position: tuple[float, float]
     line: tuple[tuple[float, float], tuple[float, float]]
     inward: tuple[float, float]
+
+    def crossing_check_points(self, grid_size):
+        """Sample the counting line and parallel bands half a metre to either side."""
+        (ax, ay), (bx, by) = self.line
+        width, height = grid_size
+        if not all(0 <= x < width and 0 <= y < height for x, y in self.line):
+            return ()
+        dx, dy = bx - ax, by - ay
+        length = hypot(dx, dy)
+        nx, ny = -dy / length * GATE_COVERAGE_MARGIN_M, dx / length * GATE_COVERAGE_MARGIN_M
+        if not all(0 <= x + side * nx < width and 0 <= y + side * ny < height
+                   for x, y in self.line for side in (-1, 1)):
+            return ()
+        segments = max(1, ceil(length / GATE_COVERAGE_SPACING_M))
+        return tuple(
+            (ax + dx * index / segments + side * nx, ay + dy * index / segments + side * ny)
+            for index in range(segments + 1) for side in (-1, 0, 1)
+        )
 
     def inward_crossing_fraction(self, before, after) -> float | None:
         """Return progress along the track segment at an inward crossing."""

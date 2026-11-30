@@ -563,7 +563,8 @@ async def get_calibration():
     """Report whether the vision pipeline has a real ground-plane calibration."""
     if camera_registry is not None:
         walkable = [[cell != CellType.WALL.value for cell in row] for row in sim_engine.grid]
-        return {"mode": "external", "fusion_ready": True, **camera_registry.coverage_summary(walkable)}
+        gates = sim_engine.venue.gates if sim_engine.venue is not None else ()
+        return {"mode": "external", "fusion_ready": True, **camera_registry.coverage_summary(walkable, gates=gates)}
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
     return vision_pipeline.calibration_status()

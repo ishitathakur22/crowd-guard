@@ -23,7 +23,7 @@ def main():
         venue = VenueLayout.load(args.venue)
         registry = CameraRegistry.load(args.registry, (venue.width, venue.height))
         walkable = [[cell != CellType.WALL.value for cell in row] for row in venue.grid()]
-        summary = registry.coverage_summary(walkable)
+        summary = registry.coverage_summary(walkable, gates=venue.gates)
     except (KeyError, OSError, TypeError, ValueError) as exc:
         parser.exit(1, f"Invalid venue or camera registry: {exc}\n")
     print(json.dumps(summary, indent=2, allow_nan=False))

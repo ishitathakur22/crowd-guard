@@ -45,6 +45,9 @@ def test_external_cameras_share_coverage_and_disconnect_independently(tmp_path, 
     assert calibration["covered_walkable_cells"] == 60
     assert calibration["pairs"] == [{"camera_a": "north", "camera_b": "south",
                                       "overlap_walkable_cells": 12, "relationship": "overlap"}]
+    assert calibration["gates"] == [
+        {"gate_id": "entry", "cameras_covering_crossing": [], "union_covers_crossing": False},
+    ]
     waiting = local.get("/api/vision/status").json()
     assert waiting["active_camera_count"] == 0 and waiting["camera_count"] == 2
     assert local.post("/api/vision/start", json={}).status_code == 409

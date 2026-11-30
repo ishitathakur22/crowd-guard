@@ -16,7 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.density import local_density
 from backend.ingress import MeasuredGateArrivals
 from backend.models import CellType
-from backend.observations import ObservationFrame, ObservationPerson, covered_people, rasterize_coverage
+from backend.observations import (
+    ObservationFrame, ObservationPerson, coverage_contains as polygon_contains, covered_people, rasterize_coverage,
+)
 from backend.prediction import PILEUP_DENSITY
 from backend.simulation import SimulationEngine
 from backend.venue import VenueLayout
@@ -181,6 +183,7 @@ def score_gate_count_windows(frames, venue, windows, max_gap_sec, *,
     times = sorted(frames)
     gates = {gate.gate_id: gate for gate in venue.gates}
     visibility = {}
+    walls = set(venue.walls)
     rows = []
     for entry in windows:
         start, end = entry["start_sec"], entry["end_sec"]
@@ -190,13 +193,10 @@ def score_gate_count_windows(frames, venue, windows, max_gap_sec, *,
         if gate_id not in gates:
             raise ValueError(f"unknown gate in count window: {gate_id}")
         if coverage_contains is not None and gate_id not in visibility:
-            left, right = gates[gate_id].line
-            visible = coverage_contains(*left) and coverage_contains(*right)
-            if visible:
-                segments = max(1, int(np.ceil(2 * np.linalg.norm(np.subtract(right, left)))))
-                visible = all(coverage_contains(*point)
-                              for point in np.linspace(left, right, segments + 1)[1:-1])
-            visibility[gate_id] = visible
+            points = gates[gate_id].crossing_check_points((venue.width, venue.height))
+            visibility[gate_id] = bool(points) and all(
+                (int(x), int(y)) not in walls and coverage_contains(x, y) for x, y in points
+            )
         first = max(0, bisect_right(times, start) - 1)
         last = min(len(times) - 1, bisect_left(times, end))
         samples = times[first:last + 1]
@@ -529,7 +529,8 @@ def main():
     if args.gate_counts:
         windows = json.loads(args.gate_counts.read_text(encoding="utf-8"))
         report["gate_crossings"] = score_gate_count_windows(
-            frames, venue, windows, args.max_track_gap, arrivals=arrivals
+            frames, venue, windows, args.max_track_gap, arrivals=arrivals,
+            coverage_contains=lambda x, y: polygon_contains(polygon, x, y),
         )
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 

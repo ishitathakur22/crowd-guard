@@ -1,0 +1,20 @@
+# Record shadow-pilot events for operator review
+
+With CrowdGuard running in shadow mode, open an edge-environment terminal on the same machine. Choose a duration in seconds and a new path in the approved study directory.
+
+```powershell
+New-Item -ItemType Directory -Path study -Force
+python scripts/record_pilot_events.py --duration-sec 120 --out study/pilot-events.jsonl
+```
+
+The recorder connects to the loopback dashboard on port 8001. Pass `--port` if the server uses a different port. It exits when the duration elapses or the connection closes. Keep the file alongside timestamped staff observations when reviewing a trial.
+
+## Read the event log
+
+Each JSONL row contains the initial shadow snapshot or a change in status, coverage, forecast availability, warning, or gate advice. Use `recorded_at_unix_sec` to align the row with operator notes and `elapsed_sec` to locate it relative to the start of the recording.
+
+- `observation` records freshness, the fallback reason, aggregate count and capture time, and camera status and owned-cell counts when available. `covered_cells` counts covered floor cells. `coverage_sha256` changes when their layout changes, including changes that keep the same count.
+- `forecast_warnings` uses dashboard warning IDs. It records whether each warning concerns a current breach, its source, its predicted density and time, and any suggested diversion. `gate_advisories` records each current suggested gate action and its source. An empty list means that snapshot displays no advisories of that type. Check observation status and forecast availability before interpreting the empty list.
+- Each row includes the metrics available at the time of the change. Frame age, aggregate counts, capture times, warning countdowns and density readings alone do not generate extra rows.
+
+The file contains only event metadata. Treat it as a record of dashboard state for comparison with independent staff notes. Follow the trial's local retention policy.

@@ -2,6 +2,8 @@
 
 ## Record predictions
 
+Use synchronized observation exports to repeat a handoff with a local registry server. [Multi-camera replay](multi-camera-replay.md)
+
 With the local CrowdGuard server running in camera registry mode, use the edge environment to record a bounded interval of fused tracking snapshots.
 
 ```powershell

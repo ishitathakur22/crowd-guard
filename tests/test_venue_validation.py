@@ -325,3 +325,12 @@ def test_gate_validation_distinguishes_empty_frames_from_missing_tracks_or_cover
         tracked, venue, [window], 0.51, coverage_contains=lambda x, y: x >= 2
     )
     assert outside["status"] == "gate_outside_coverage" and outside["detected"] is None
+
+    one_sided, = score_gate_count_windows(
+        tracked, venue, [window], 0.51, coverage_contains=lambda x, y: x >= 1
+    )
+    assert one_sided["status"] == "gate_outside_coverage" and one_sided["absolute_error_people"] is None
+    two_sided, = score_gate_count_windows(
+        tracked, venue, [window], 0.51, coverage_contains=lambda x, y: 0.5 <= x <= 1.5
+    )
+    assert two_sided["status"] == "scored" and two_sided["detected"] == 1

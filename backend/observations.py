@@ -53,7 +53,12 @@ class ObservationFrame:
 def rasterize_coverage(coverage, width: int, height: int) -> np.ndarray:
     """Select grid cells whose centres are inside the measured polygon."""
     y, x = np.ogrid[0.5:height:1.0, 0.5:width:1.0]
-    inside = np.zeros((height, width), dtype=bool)
+    return coverage_contains(coverage, x, y)
+
+
+def coverage_contains(coverage, x, y) -> np.ndarray:
+    """Test positions against the measured polygon, including its boundary."""
+    inside = np.zeros(np.broadcast(x, y).shape, dtype=bool)
     on_boundary = np.zeros_like(inside)
     if coverage is None:
         return inside
