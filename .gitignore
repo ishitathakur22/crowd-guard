@@ -66,6 +66,29 @@ htmlcov/
 benchmarks/*.json
 benchmarks/*.npz
 
+# Local paths used by the venue pilot and trajectory evaluation guides.
+/reports/
+/study/
+/pilot-results/
+/pilot.json
+/venue-report.json
+/tracks.txt
+/hermes-fit-inputs/
+/hermes-reference/
+/zenodo-1054017-inputs/
+/lyon-originals/
+/lyon-converted/
+/Pedestrian_Trajectories.zip
+
+# Camera recordings and exported clips.
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.wmv
+*.flv
+*.webm
+
 # --- Local Runtime Artifacts, Logs & Temp Files -------------------------------
 backend/.cache/
 frontend/.cache/
