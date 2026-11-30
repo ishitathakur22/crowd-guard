@@ -46,6 +46,8 @@ The publishers run person detection and ByteTrack and send calibrated positions 
 
 Each walkable floor cell is assigned to its highest-priority fresh camera. Only the owner's detections contribute in that cell, including an explicit empty detection frame. When an owner stops or expires, the next fresh camera covering that cell takes over. Cells with no fresh calibrated view fall back to the simulation.
 
+Exercise the handoff, expiry, recovery, and shadow controls from a temporary server before connecting cameras. [Synthetic shadow-pilot rehearsal](pilot-rehearsal.md)
+
 ## Follow a track across views
 
 The server associates camera-local ByteTrack IDs with venue IDs such as `venue_1`. Turn on **Labels** in the dashboard to see them. In the API, `real_agents[].track_id` is the venue ID, while `camera_id` and `camera_track_id` identify the current contributing detection. The same venue ID can transfer to another view, and two linked detections contribute a single person to occupancy.

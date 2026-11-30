@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 import uvicorn
@@ -20,6 +21,20 @@ def get_json(port: int, route: str) -> dict:
 
 
 async def verify_server(port: int) -> None:
+    async with asyncio.timeout(10):
+        while True:
+            try:
+                readiness = await asyncio.to_thread(get_json, port, "/ready")
+            except HTTPError as exc:
+                if exc.code != 503:
+                    raise
+                exc.close()
+                await asyncio.sleep(0.05)
+            else:
+                break
+    if readiness != {"status": "ready", "simulation": "running"}:
+        raise RuntimeError(f"Expected a running simulation: {readiness}")
+
     health = await asyncio.to_thread(get_json, port, "/health")
     config = await asyncio.to_thread(get_json, port, "/api/config")
     state = await asyncio.to_thread(get_json, port, "/simulation/state")
@@ -70,7 +85,7 @@ async def main() -> None:
             server.should_exit = True
             await task
 
-    print("Simulation-only deployment smoke passed (health, HTTP state, WebSocket tick).")
+    print("Simulation-only deployment smoke passed (readiness, health, HTTP state, WebSocket tick).")
 
 
 if __name__ == "__main__":

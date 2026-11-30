@@ -231,12 +231,12 @@ The `render.yaml` blueprint defines a simulation-only Python web service.
    | **Plan** | Free |
    | **Build Command** | `python -m pip install -r requirements-deploy.txt && python -m pip check` |
    | **Start Command** | `python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT` |
-   | **Health Check Path** | `/health` |
+   | **Health Check Path** | `/ready` |
    | **Environment Variables** | `PYTHON_VERSION=3.12.10`, `ENABLE_VISION=0` |
 
 4. Click **Apply**. Once deployed, open the assigned `https://<service-name>.onrender.com` URL to view the live simulation.
 
-Run the [release smoke test](docs/edge-pilot.md#simulation-only-release-check) locally before deploying.
+Review the deployment smoke job on GitHub and run the same check locally when changing the runtime. [Deployment CI](docs/deployment-ci.md) · [Local release check](docs/edge-pilot.md#simulation-only-release-check)
 
 ---
 

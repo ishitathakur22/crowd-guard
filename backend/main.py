@@ -24,6 +24,7 @@ from .simulation import SimulationEngine, TICK_DURATION_SEC
 # with no opportunity to serve websockets.
 MIN_TICK_PERIOD_SEC = 0.002
 CAPTURE_STOP_TIMEOUT_SEC = 3.0
+SIMULATION_READINESS_MAX_AGE_SEC = 15.0
 
 ENABLE_VISION_ENV = os.environ.get("ENABLE_VISION", "1").strip().lower()
 ENABLE_VISION = ENABLE_VISION_ENV not in ("0", "false", "no")
@@ -37,8 +38,13 @@ VISION_TOKEN = os.environ.get("CROWDGUARD_VISION_TOKEN")
 
 
 @asynccontextmanager
-async def lifespan(_app):
-    tasks = [asyncio.create_task(simulation_loop()), asyncio.create_task(broadcast_state())]
+async def lifespan(application):
+    runtime = application.state
+    runtime.simulation_phase = "starting"
+    runtime.simulation_progress_at = time.monotonic()
+    runtime.simulation_task = asyncio.create_task(simulation_loop(runtime))
+    runtime.broadcast_task = asyncio.create_task(broadcast_state())
+    tasks = [runtime.simulation_task, runtime.broadcast_task]
     if vision_pipeline is not None:
         tasks.append(asyncio.create_task(broadcast_vision_state()))
     try:
@@ -169,7 +175,7 @@ async def restrict_pilot_access(request: Request, call_next):
         path == "/ingest/vision" and request.method == "POST"
     ) or (path.startswith("/ingest/vision/") and request.method == "DELETE")
     if (
-        _edge_access_required() and path != "/health" and not is_publisher
+        _edge_access_required() and path not in ("/health", "/ready") and not is_publisher
         and not _local_origin_allowed(request)
     ):
         return JSONResponse({"detail": "Edge dashboard requires a local, same-origin connection"}, status_code=403)
@@ -194,6 +200,26 @@ async def health():
         "vision": vision,
     }
 
+
+@app.get("/ready")
+async def readiness(request: Request):
+    runtime = request.app.state
+    simulation_task = getattr(runtime, "simulation_task", None)
+    if simulation_task is None:
+        phase = "starting"
+    elif runtime.broadcast_task.done():
+        phase = "broadcast_stopped"
+    elif simulation_task.done():
+        phase = "stopped"
+    elif time.monotonic() - runtime.simulation_progress_at > SIMULATION_READINESS_MAX_AGE_SEC:
+        phase = "stalled"
+    else:
+        phase = runtime.simulation_phase
+    ready = phase in ("running", "paused")
+    return JSONResponse({"status": "ready" if ready else "not_ready", "simulation": phase},
+                        status_code=200 if ready else 503)
+
+
 @app.get("/api/config")
 async def get_config():
     config = {"vision_enabled": bool(ENABLE_VISION and (vision_pipeline is not None or camera_registry is not None))}
@@ -205,7 +231,7 @@ async def get_config():
 # SIMULATION LOOP
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-async def simulation_loop():
+async def simulation_loop(runtime):
     """
     Drive the simulation on a monotonic deadline.
 
@@ -222,12 +248,14 @@ async def simulation_loop():
     time and distort every forecast made from it.
     """
     sim_engine.running = True
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     next_deadline = time.monotonic()
 
     while sim_engine.running:
         speed = 1.0 if sim_engine.shadow_mode else sim_engine.sim_speed
         if speed <= 0:
+            runtime.simulation_phase = "paused"
+            runtime.simulation_progress_at = time.monotonic()
             await asyncio.sleep(0.5)
             next_deadline = time.monotonic()  # resuming must not replay the pause
             continue
@@ -236,6 +264,8 @@ async def simulation_loop():
         try:
             await loop.run_in_executor(None, sim_engine.update)
         except Exception:
+            runtime.simulation_phase = "tick_failed"
+            runtime.simulation_progress_at = time.monotonic()
             logger.exception("Simulation tick failed")
             await asyncio.sleep(0.5)
             next_deadline = time.monotonic()
@@ -243,6 +273,8 @@ async def simulation_loop():
 
         next_deadline += period
         now = time.monotonic()
+        runtime.simulation_phase = "running"
+        runtime.simulation_progress_at = now
         if next_deadline < now:
             # The tick overran its slot. Re-base instead of catching up.
             next_deadline = now

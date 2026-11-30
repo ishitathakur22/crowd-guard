@@ -5,7 +5,7 @@ services:
     plan: free
     buildCommand: "python -m pip install -r requirements-deploy.txt && python -m pip check"
     startCommand: "python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT"
-    healthCheckPath: /health
+    healthCheckPath: /ready
     envVars:
       - key: ENABLE_VISION
         value: "0"

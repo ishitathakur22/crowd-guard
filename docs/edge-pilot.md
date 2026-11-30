@@ -22,7 +22,9 @@ python3.12 -m venv .venv-deploy
 ./.venv-deploy/bin/python scripts/smoke_deploy.py
 ```
 
-The smoke test starts the ASGI app on an ephemeral loopback port with vision disabled. It checks readiness, configuration, and simulation state over HTTP, then verifies that the WebSocket streams a venue map and an advancing simulation tick. It stops the server at the end.
+The smoke test starts the ASGI app on an ephemeral loopback port with vision disabled. It waits for `/ready` to confirm the simulation has completed a tick, then checks `/health`, configuration, state, and an advancing WebSocket stream. It stops the server at the end.
+
+Use `/ready` for the Render health check. It returns HTTP 503 during startup, after a failed tick, when a core task has stopped, or after 15 seconds without a completed tick or paused-loop update. An intentional pause stays ready while the loop is responsive. `/health` remains available as a process check. Both endpoints omit venue and observation data.
 
 ## Local shadow pilot
 
@@ -94,6 +96,6 @@ The Vision Capture panel and `/api/vision/status` report processed frames, faile
 | Camera is moved, resolution changes or calibration drifts | Withdraw that source from use. Repeat image-to-floor calibration and verification with independently measured check points, then start a new source session. |
 | Replay is cancelled or ends | Check that prior frames expire and that restarting replay begins a new session. Confirm that elapsed wall time and video time are visible and interpreted consistently. |
 | UI disagrees with staff | Record the timestamp, covered zone, observation age, relevant warning ID and staff count. Preserve only the data permitted by the trial policy. Review before any operational decisions rely on the system. |
-| Edge process needs rollback | Stop capture and the server, restore the recorded code, model and configuration versions, and rerun the smoke and recovery checks. Keep the previous package/config versions available for the trial. |
+| Edge process needs rollback | Stop capture and the server, restore the recorded code, models, and configuration, then verify the saved release fingerprint and rerun the smoke and recovery checks. [Edge release verification](edge-release.md) |
 
 Compare held-out forecasts against persistence using the same observable area and horizon. Log missed events, false alerts, lead times, frame age, dropped frames, p95 frame-to-dashboard latency, peak VRAM and peak resident memory. Measure one camera first and repeat under realistic load before expanding. Set thresholds and decide how operators will compare current conditions with staff measurements before the trial. Connecting venue alerting or gate-control systems is a separate deployment step.
