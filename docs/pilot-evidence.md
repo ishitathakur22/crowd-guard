@@ -11,4 +11,6 @@ Omit `--out` for standard output. Use a new report path when saving the JSON. Th
 
 If the pilot includes a staff advisory comparison, pass its report with `--advisory-review reports/pilot-advisory-review.json`. The index includes counts of watched windows and advisory outcomes.
 
+Use `--coverage-review reports/pilot-coverage.json` to include time by observation status and gaps in the recording. Use `--handoff-acceptance reports/handoff-acceptance.json` to include aggregate handoff counts, the decision, and the number of camera directions in each decision state. Both sections appear when their reports are supplied. [Coverage review](pilot-coverage-review.md) · [Handoff targets](pilot-handoff-acceptance.md)
+
 The index reports each source separately. An omitted report is `missing`. A preflight or replay decision can be `passed`, `failed`, or `insufficient_data`. The rehearsal produces a report after a successful synthetic run. Staff reviews report `compared` or `insufficient_data`, according to the evidence available. The command exits with `0` when it emits a summary and `2` for invalid input or an unusable output path. Review field performance using the trial's agreed measurements. [Edge pilot runbook](edge-pilot.md#review-and-recovery)

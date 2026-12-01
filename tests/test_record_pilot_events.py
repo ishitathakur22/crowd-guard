@@ -153,6 +153,32 @@ def test_invalid_sampling_interval_creates_no_file(tmp_path, interval):
     assert not output.exists()
 
 
+def test_heartbeat_records_fallback_and_uses_only_received_snapshots(tmp_path, monkeypatch):
+    fresh = sample_update()
+    stale = deepcopy(fresh)
+    stale["state"]["observation"].update(status="stale", coverage=None, observed_count=None)
+    FakeDashboard(monkeypatch, [fresh, stale, stale, stale, None, stale, fresh])
+    output = tmp_path / "heartbeat-events.jsonl"
+
+    assert record_pilot_events.record_pilot_events(output, port=8001, duration=3, heartbeat_interval_sec=0.5) == 5
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [row["elapsed_sec"] for row in rows] == [0.25, 0.5, 1.0, 2.25, 2.5]
+    assert [row["observation"]["status"] for row in rows] == ["fresh", "stale", "stale", "stale", "fresh"]
+
+
+def test_heartbeat_and_count_sampling_share_one_row_when_both_are_due(tmp_path, monkeypatch):
+    first = sample_update()
+    second = deepcopy(first)
+    second["state"]["observation"].update(captured_at=1_780_000_001.5, observed_count=0)
+    FakeDashboard(monkeypatch, [first, first, second])
+    output = tmp_path / "sampled-heartbeats.jsonl"
+
+    assert record_pilot_events.record_pilot_events(output, port=8001, duration=1, sample_interval_sec=0.5,
+                                                  heartbeat_interval_sec=0.5) == 2
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [row["observation"]["observed_count"] for row in rows] == [4, 0]
+
+
 def test_record_refuses_to_replace_existing_output(tmp_path, monkeypatch):
     output = tmp_path / "previous.jsonl"
     output.write_bytes(b"previous log\n")

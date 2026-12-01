@@ -82,6 +82,31 @@ def test_omitted_inputs_are_missing_and_insufficient_staff_data_stays_distinct(t
     assert summary["evidence"]["staff_headcounts"]["unmatched_samples"] == 2
 
 
+def test_extensions_index_coverage_and_handoff_decisions_without_camera_details(tmp_path):
+    coverage = write_report(tmp_path / "coverage.json", {
+        "status": "summarized", "event_snapshots": 6, "span_sec": 10.0, "attributed_sec": 6.0,
+        "unobserved_sec": 4.0, "status_seconds": {"fresh": 2.5, "stale": 3.5},
+        "cameras": {"private camera": {"fresh_sec": 2.5}},
+    })
+    handoffs = write_report(tmp_path / "handoff.json", {
+        "status": "insufficient_data", "overall": {
+            "reference_handoffs": 5, "retained_ids": 4, "identity_switches": 1, "missed_handoffs": 0,
+        },
+        "by_camera_direction": [
+            {"from_camera": "private camera", "to_camera": "private destination", "status": "pass"},
+            {"from_camera": "private destination", "to_camera": "private camera", "status": "insufficient_data"},
+        ],
+    })
+    summary = summarize_evidence(coverage_review=coverage, handoff_acceptance=handoffs)
+
+    assert summary["counts_by_status"] == {"missing": 5, "summarized": 1, "insufficient_data": 1}
+    assert summary["evidence"]["coverage_review"]["unobserved_sec"] == 4.0
+    assert summary["evidence"]["coverage_review"]["status_seconds"] == {"fresh": 2.5, "stale": 3.5}
+    assert summary["evidence"]["handoff_acceptance"]["overall"]["retained_ids"] == 4
+    assert summary["evidence"]["handoff_acceptance"]["directions_by_status"] == {"passed": 1, "insufficient_data": 1}
+    assert "private" not in json.dumps(summary)
+
+
 @pytest.mark.parametrize(("changes", "message"), [
     ({"format_version": True}, "version 1"),
     ({"staff_samples": True}, "nonnegative count"),

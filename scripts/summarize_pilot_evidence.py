@@ -14,6 +14,8 @@ WARNING_COUNTS = ("cuts_with_future_reference", "fully_sampled_cuts", "observed_
                   "unverified_alert_cells")
 STAFF_COUNTS = ("event_snapshots", "staff_samples", "paired_samples", "distinct_capture_timestamps")
 ADVISORY_OUTCOMES = {"confirmed_onset", "verified_clear_in_window", "repeat_for_onset", "unverified"}
+HANDOFF_COUNTS = ("reference_handoffs", "retained_ids", "identity_switches", "missed_handoffs")
+OBSERVATION_STATES = {"fresh", "stale", "unavailable", "uncalibrated", "simulation"}
 
 
 def choice(row, field, allowed):
@@ -107,6 +109,28 @@ def summarize_advisory_review(report):
     }
 
 
+def summarize_coverage_review(report):
+    status = choice(report, "status", {"summarized", "insufficient_data"})
+    durations = {field: report.get(field) for field in ("span_sec", "attributed_sec", "unobserved_sec")}
+    status_seconds = report.get("status_seconds")
+    if not isinstance(status_seconds, dict) or status_seconds.keys() - OBSERVATION_STATES:
+        raise ValueError("Expected coverage duration by observation status")
+    if any(type(value) not in (int, float) or not 0 <= value < float("inf")
+           for value in (*durations.values(), *status_seconds.values())):
+        raise ValueError("Expected finite nonnegative coverage durations")
+    return {"status": status, **counts(report, ("event_snapshots",)), **durations, "status_seconds": status_seconds}
+
+
+def summarize_handoff_acceptance(report):
+    status = decision_status(report)
+    overall = counts(report.get("overall"), HANDOFF_COUNTS)
+    directions = report.get("by_camera_direction")
+    if not isinstance(directions, list):
+        raise ValueError("Expected camera direction decisions")
+    return {"status": status, "overall": overall,
+            "directions_by_status": dict(Counter(decision_status(row) for row in directions))}
+
+
 def summarize_file(path, summarize):
     if path is None:
         return {"status": "missing"}
@@ -117,7 +141,8 @@ def summarize_file(path, summarize):
     return {**summarize(report), "sha256": sha256(payload).hexdigest()}
 
 
-def summarize_evidence(*, rehearsal=None, preflight=None, replay_acceptance=None, staff_review=None, advisory_review=None):
+def summarize_evidence(*, rehearsal=None, preflight=None, replay_acceptance=None, staff_review=None, advisory_review=None,
+                       coverage_review=None, handoff_acceptance=None):
     sources = {
         "synthetic_rehearsal": (rehearsal, summarize_rehearsal),
         "setup_preflight": (preflight, summarize_preflight),
@@ -125,6 +150,10 @@ def summarize_evidence(*, rehearsal=None, preflight=None, replay_acceptance=None
         "staff_headcounts": (staff_review, summarize_staff_review),
         "staff_advisories": (advisory_review, summarize_advisory_review),
     }
+    if coverage_review is not None:
+        sources["coverage_review"] = (coverage_review, summarize_coverage_review)
+    if handoff_acceptance is not None:
+        sources["handoff_acceptance"] = (handoff_acceptance, summarize_handoff_acceptance)
     evidence = {}
     for name, (path, summarize) in sources.items():
         try:
@@ -145,12 +174,15 @@ def main():
     parser.add_argument("--replay-acceptance", type=Path, help="JSON from check_pilot_report.py")
     parser.add_argument("--staff-review", type=Path, help="JSON from review_pilot_events.py")
     parser.add_argument("--advisory-review", type=Path, help="JSON from review_pilot_advisories.py")
+    parser.add_argument("--coverage-review", type=Path, help="JSON from summarize_pilot_coverage.py")
+    parser.add_argument("--handoff-acceptance", type=Path, help="JSON from check_handoff_report.py")
     parser.add_argument("--out", type=Path, help="new JSON file (default: stdout)")
     args = parser.parse_args()
     try:
         summary = summarize_evidence(rehearsal=args.rehearsal, preflight=args.preflight,
                                      replay_acceptance=args.replay_acceptance, staff_review=args.staff_review,
-                                     advisory_review=args.advisory_review)
+                                     advisory_review=args.advisory_review, coverage_review=args.coverage_review,
+                                     handoff_acceptance=args.handoff_acceptance)
         document = json.dumps(summary, indent=2, allow_nan=False) + "\n"
         if args.out is None:
             print(document, end="")

@@ -20,3 +20,5 @@ The review checks the nearest recorded snapshot to each staff count. Both the sn
 The report shows matched and unmatched counts, the reason for each unmatched count, and file fingerprints. The signed error is the camera count minus the staff count. The report includes the mean absolute error and how many distinct capture timestamps contributed to it. A complete review with zero matches reports `insufficient_data` and null errors. This report measures count agreement on the paired samples from that run.
 
 For congestion warning review, use independently watched intervals for the same venue cells and camera footprint. [Staff advisory review](pilot-advisory-review.md)
+
+Staff can collect observations in CSV with local clock times and convert them to review JSONL using the agreed footprint. [Prepare staff observations from CSV](pilot-staff-intake.md)

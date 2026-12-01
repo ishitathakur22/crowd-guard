@@ -11,9 +11,11 @@ The recorder connects to the loopback dashboard on port 8001. Pass `--port` if t
 
 For headcount review, add `--sample-interval-sec 1` to save additional fresh counts at least one second apart from the previous row. A periodic row requires a new capture timestamp and measured coverage. Status and advisory changes are still written immediately. The recorder uses the next eligible dashboard update, so compare staff counts with the capture timestamps in the log.
 
+For coverage continuity review, add `--heartbeat-interval-sec 1` to save received status updates at regular intervals, including during stale or unavailable periods. Status transitions are still saved immediately. Each heartbeat comes from the next dashboard update after the interval, so a silent feed leaves a gap in the log. [Coverage review](pilot-coverage-review.md)
+
 ## Read the event log
 
-Each JSONL row contains the initial shadow snapshot, a change in status, coverage or advisories, or a periodic headcount sample. Use `recorded_at_unix_sec` to align the row with operator notes and `elapsed_sec` to locate it relative to the start of the recording.
+Each JSONL row contains the initial shadow snapshot, a change in status, coverage or advisories, or a periodic sample. Use `recorded_at_unix_sec` to align the row with operator notes and `elapsed_sec` to locate it relative to the start of the recording.
 
 - `observation` records freshness, the fallback reason, aggregate count and capture time, and camera status and owned-cell counts when available. `covered_cells` counts covered floor cells. `coverage_sha256` changes when their layout changes, including changes that keep the same count.
 - `forecast_warnings` uses dashboard warning IDs. It records whether each warning concerns a current breach, its source, its predicted density and time, and any suggested diversion. `gate_advisories` records each current suggested gate action and its source. An empty list means that snapshot displays no advisories of that type. Check observation status and forecast availability before interpreting the empty list.

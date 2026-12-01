@@ -40,3 +40,5 @@ python scripts/eval_handoffs.py --reference study/reference.jsonl --predictions 
 ```
 
 The scorer matches foot positions one-to-one within each camera and timestamp. A reference handoff occurs when successive labels for one person change cameras within the specified gap. It retains the ID when both predictions share an ID, records an identity switch when their IDs differ, and records a miss when either predicted ID is unavailable. The report includes retention by camera direction and counts predicted IDs associated with more than one reference person. Missing prediction snapshots contribute misses, and the report counts prediction timestamps outside the annotation timeline. The retention rate is `null` when the reference has no eligible handoffs.
+
+Compare the scored report with agreed minimum sample counts and outcome targets for the pilot. [Handoff acceptance](pilot-handoff-acceptance.md)
