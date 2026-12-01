@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import json
+from threading import Event
 
 import pytest
 
@@ -108,17 +109,24 @@ def test_live_snapshot_rejects_buffered_frames_and_old_forecast_seeds(mutate):
     assert live.read_snapshot(message, stamp=EPOCH, received=1).source is None
 
 
-def test_preview_reconnect_resets_episode_and_never_posts(monkeypatch, capsys):
+def test_preview_reconnect_resets_episode_and_never_posts(monkeypatch, capsys, tmp_path):
     socket = Dashboard(monkeypatch, [
         (0.25, {}), (0.25, {"warning": True}), (0.25, OSError()),
         (0.25, {"warning": True}), (0.25, {"warning": True}),
         (0.25, {}), (0.25, {"warning": True}),
     ])
     monkeypatch.setattr(live, "sleep", lambda delay: setattr(socket, "now", socket.now + delay))
-    monkeypatch.setattr(live, "open_dashboard_websocket", lambda port: nullcontext(socket))
+    report = tmp_path / "relay-health.json"
+    dashboard_states = []
+
+    def open_dashboard(_port):
+        dashboard_states.append(json.loads(report.read_text(encoding="utf-8"))["dashboard_status"])
+        return nullcontext(socket)
+
+    monkeypatch.setattr(live, "open_dashboard_websocket", open_dashboard)
     monkeypatch.setenv(live.WEBHOOK_ENV, "not-an-endpoint")
     monkeypatch.setattr(live, "send_advisories", lambda *args: pytest.fail("Preview attempted delivery"))
-    monkeypatch.setattr("sys.argv", ["relay_live_advisories.py", "--duration-sec", "4"])
+    monkeypatch.setattr("sys.argv", ["relay_live_advisories.py", "--duration-sec", "4", "--health-report", str(report)])
 
     live.main()
 
@@ -127,6 +135,26 @@ def test_preview_reconnect_resets_episode_and_never_posts(monkeypatch, capsys):
     assert [row["first_seen_unix_sec"] for row in rows] == [EPOCH + 1.5, EPOCH + 3.75]
     assert rows[0]["advisory_id"] != rows[1]["advisory_id"]
     assert "Reconnecting" in output.err
+    assert dashboard_states == ["connecting", "reconnecting"]
+    health = json.loads(report.read_text(encoding="utf-8"))
+    assert health["mode"] == "preview"
+    assert health["relay_status"] == "stopped" and health["dashboard_status"] == "disconnected"
+    assert health["previewed"] == 2 and health["dashboard_errors"] == 1
+    assert not {"observation", "warning_id", "webhook_url", "endpoint"} & health.keys()
+
+
+def test_health_report_needs_a_new_file_before_relay_runs(monkeypatch, capsys, tmp_path):
+    report = tmp_path / "existing.json"
+    report.write_text("previous report", encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["relay_live_advisories.py", "--health-report", str(report)])
+    monkeypatch.setattr(live, "follow_dashboard", lambda **kwargs: pytest.fail("Relay ran with an existing report"))
+
+    with pytest.raises(SystemExit) as error:
+        live.main()
+
+    assert error.value.code == 2
+    assert "new file" in capsys.readouterr().err
+    assert report.read_text(encoding="utf-8") == "previous report"
 
 
 def test_dashboard_must_be_in_shadow_mode():
@@ -136,9 +164,11 @@ def test_dashboard_must_be_in_shadow_mode():
         live.read_snapshot(message, stamp=EPOCH, received=1)
 
 
-def test_webhook_retries_once_with_same_payload_and_deadline(monkeypatch, capsys):
+def test_webhook_retries_once_with_same_payload_and_deadline(monkeypatch, capsys, tmp_path):
     sent = []
-    delivery = live.LiveDelivery("http://127.0.0.1:9001/fixture", 5)
+    report = tmp_path / "relay-health.json"
+    health = live.RelayHealth("send", report)
+    delivery = live.LiveDelivery("http://127.0.0.1:9001/fixture?credential=fixture-secret", 5, health)
     monkeypatch.setattr(live, "monotonic", lambda: 1.0)
     monkeypatch.setattr(delivery.closed, "wait", lambda seconds: None)
 
@@ -152,13 +182,21 @@ def test_webhook_retries_once_with_same_payload_and_deadline(monkeypatch, capsys
 
     delivery._deliver(payload, 2.5, delivery.generation)
 
-    assert sent == [([payload], "http://127.0.0.1:9001/fixture", 1.5)] * 2
+    assert sent == [([payload], delivery.endpoint, 1.5)] * 2
     assert "acknowledged" in capsys.readouterr().err
+    health.publish(force=True)
+    status = report.read_text(encoding="utf-8")
+    assert "fixture-secret" not in status and "fixture-id" not in status
+    counters = json.loads(status)
+    assert counters["delivered"] == counters["retried"] == counters["delivery_errors"] == 1
+    assert counters["delivery_in_flight"] is False
 
 
-def test_webhook_skips_expired_and_discarded_alerts_and_bounds_pending(monkeypatch, capsys):
+def test_webhook_skips_expired_and_discarded_alerts_and_bounds_pending(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(live, "MAX_PENDING_ADVISORIES", 1)
-    delivery = live.LiveDelivery("http://127.0.0.1:9001/fixture", 5)
+    report = tmp_path / "relay-health.json"
+    health = live.RelayHealth("send", report)
+    delivery = live.LiveDelivery("http://127.0.0.1:9001/fixture", 5, health)
     monkeypatch.setattr(live, "monotonic", lambda: 1.0)
     monkeypatch.setattr(live, "send_advisories", lambda *args: pytest.fail("Invalid advisory attempted delivery"))
     payload = {"advisory_id": "fixture-id"}
@@ -175,3 +213,35 @@ def test_webhook_skips_expired_and_discarded_alerts_and_bounds_pending(monkeypat
     assert "queue was full" in err
     assert "Discarded 1" in err
     assert "expired" in err
+    health.publish(force=True)
+    assert json.loads(report.read_text(encoding="utf-8"))["dropped"] == 4
+
+
+def test_relay_shutdown_is_bounded_when_a_webhook_request_blocks(monkeypatch, capsys, tmp_path):
+    entered, unblock = Event(), Event()
+
+    def blocking_request(*_args):
+        entered.set()
+        unblock.wait(timeout=5)
+
+    monkeypatch.setattr(live, "send_advisories", blocking_request)
+    monkeypatch.setattr(live, "SHUTDOWN_WAIT_SEC", 0.01)
+    report = tmp_path / "relay-health.json"
+    health = live.RelayHealth("send", report)
+    delivery = live.LiveDelivery("http://127.0.0.1:9001/fixture", 5, health)
+    try:
+        with delivery:
+            expires = live.monotonic() + 10
+            delivery.enqueue({"advisory_id": "blocked"}, expires)
+            assert entered.wait(timeout=2)
+            delivery.enqueue({"advisory_id": "waiting"}, expires)
+        health.publish(force=True)
+        assert delivery.thread.is_alive() and delivery.thread.daemon
+        assert "outcome is unknown" in capsys.readouterr().err
+        status = json.loads(report.read_text(encoding="utf-8"))
+        assert status["shutdown_incomplete"] and status["delivery_in_flight"]
+        assert status["delivered"] == 0 and status["dropped"] == 1
+    finally:
+        unblock.set()
+        delivery.thread.join(timeout=2)
+    assert not delivery.thread.is_alive()

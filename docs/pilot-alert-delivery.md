@@ -18,7 +18,16 @@ python scripts/relay_live_advisories.py --send --timeout-sec 3
 
 The payload event type is `crowdguard_live_shadow_advisory`. Each payload carries the advisory ID, warning ID, first-seen Unix time, and forecast ETA. Use the `Idempotency-Key` header to deduplicate delivery attempts for an episode. The relay retries a transient connection or HTTP failure at most once, with the same key and only before the freshness deadline. Use one relay per dashboard to avoid duplicate subscriptions. Advisory messages are for staff review and do not send gate commands.
 
-The sender keeps at most 32 waiting advisories in memory. A full queue drops new entries and reports the drop to standard error. The relay discards pending entries when a feed expires, changes, disconnects, or stops. It reports how many were discarded. A request already sent may still reach the receiver. Acknowledgements, failures and reconnect notices also appear on standard error. Press `Ctrl+C` to stop the relay.
+The sender keeps at most 32 waiting advisories in memory. A full queue drops new entries and reports the drop to standard error. The relay discards pending entries when a feed expires, changes, disconnects, or stops. Acknowledgements, failures and reconnect notices also appear on standard error. Press `Ctrl+C` to stop the relay. Shutdown waits up to one second for the sender. A request still in progress may reach the receiver, so use the receiver's acknowledgement or idempotency records to confirm delivery.
+
+### Monitor relay health
+
+Use `--health-report` with a new file in an approved local directory. The relay updates one JSON snapshot during operation and writes the terminal state when it stops. The report includes relay and dashboard status, whether the current feed is eligible for live advisories, preview and acknowledged delivery counts, retry attempts, dropped advisories, and dashboard and delivery errors. A transient request failure counts toward `delivery_errors` even when its retry succeeds. `shutdown_incomplete` identifies a sender that was still running when the shutdown wait elapsed. `updated_at_unix_sec` lets a monitor detect an outdated report. The report contains aggregate counts and states only.
+
+```powershell
+New-Item -ItemType Directory -Force reports | Out-Null
+python scripts/relay_live_advisories.py --health-report reports/live-advisory-health.json
+```
 
 ## Relay recorded shadow advisories
 

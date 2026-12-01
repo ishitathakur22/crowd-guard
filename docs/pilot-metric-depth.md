@@ -1,4 +1,47 @@
-# Compare metric depth with calibrated floor positions
+# Use metric depth with calibrated floor positions
+
+## Configure live comparison
+
+Depth is optional in shadow mode. Provide a trusted local ONNX model and a measured camera pose for each camera that uses it. CrowdGuard binds the depth config to the exact floor calibration revision. Get the revision from the calibration response, `/api/vision/calibration`, or the pilot preflight.
+
+The OpenCV CPU provider expects one fixed-shape `float32` input `[1, 3, height, width]` and one `float32` output `[1, 1, height, width]` on the same pixel lattice. The input is RGB scaled to `[0, 1]` and resized to the configured input size. Put any further normalization in the ONNX graph. Each output value is depth along the camera's forward axis in metres. Package the model's tensors in the ONNX file and record its SHA-256 after export.
+
+Save a depth config in approved local storage. Resolve `camera_model` and `model_path` relative to this file, or use absolute paths. Use the actual camera revision, digest and model input dimensions in place of the example values.
+
+```json
+{
+  "format_version": 1,
+  "camera_model": "north-metric-camera.json",
+  "model_path": "north-depth.onnx",
+  "model_sha256": "<64 lowercase hex digits>",
+  "input_size": [256, 256],
+  "calibration_revision": "<exact floor calibration revision>",
+  "floor_tolerance_m": 0.25
+}
+```
+
+For a built-in camera, set the config before starting the shadow-pilot server. Start the webcam using the calibration's camera ID. For registry mode, set the policy on each applicable publisher. [Local shadow pilot](edge-pilot.md#local-shadow-pilot) · [Multi-camera publishers](multi-camera.md#start-publishers)
+
+```powershell
+$env:CROWDGUARD_METRIC_DEPTH_CONFIG = 'C:\pilot\north-depth.json'
+$env:CROWDGUARD_METRIC_DEPTH_MODE = 'compare'
+```
+
+On a publisher command, add `--metric-depth-config C:\pilot\north-depth.json --metric-depth-mode compare`. For publisher `screen` or `fuse`, also pass `--metric-depth-venue C:\pilot\venue.json` with the same measured layout used on the server. This lets the publisher check wall cells before screening a detection or submitting a depth position. Omit the camera's depth config to use the standard calibrated homography.
+
+| Mode | Live observation policy |
+| --- | --- |
+| `compare` | Publish homography positions and report comparison counters. This is the default for a configured model. |
+| `screen` | Exclude detections when a valid same-frame depth projects inside the camera footprint and outside the floor-height tolerance. |
+| `fuse` | Apply screening and use eligible depth positions within the measured walkable footprint, at most 1 m from the homography estimate. |
+
+The runtime starts at most one depth sample every 0.5 seconds. Compare inference runs in the background. Screen and fuse wait up to 0.15 seconds by default. Use `CROWDGUARD_METRIC_DEPTH_TIMEOUT_SEC` or the publisher's `--metric-depth-timeout-sec` to set a deadline from 0.01 to 1 second. Frames between depth attempts and frames with unavailable, invalid, or late depth use homography. Depth uses the same camera frame as the detection and the same measured footprint.
+
+The local dashboard and `/api/vision/status` show depth mode and counters under capture health. External publishers emit aggregate status to standard error. Mean shift is the distance between the two estimates. Independent surveyed points provide the accuracy reference. Start in compare mode and score held-out floor points before enabling screening or fusion. [Pilot preflight](pilot-setup-check.md)
+
+If the busy-skip count keeps growing and depth samples stop completing, the model may be stuck in a native inference call. The camera continues publishing homography observations. Restart the server or publisher process to recover the depth worker.
+
+## Score held-out floor positions
 
 Run this offline check for each fixed view you plan to evaluate. Use the existing measured venue and floor calibration. Prepare candidate metric depths and independently measured floor points for the same held-out pixels. Keep the pixels used to fit the homography or camera pose out of the evaluation set. Agree on the floor-height tolerance before reviewing the results. [Camera calibration](edge-pilot.md#calibrate-a-fixed-camera)
 

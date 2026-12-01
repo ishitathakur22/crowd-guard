@@ -54,6 +54,7 @@ flowchart LR
 ### Vision & AI (Local)
 
 - **Detection and tracking.** YOLOv8n and ByteTrack produce pedestrian foot positions. The traffic worker contributes to the camera preview. Calibrated observations carry capture time, camera ID, measured coverage and calibration revision.
+- **Optional metric depth.** A locally verified ONNX model compares depth-derived positions with homography for a calibrated camera. Shadow pilots can explicitly enable floor screening or position fusion. [Metric depth](docs/pilot-metric-depth.md)
 - **Observed density.** Fresh camera counts replace simulated counts in covered cells. The dashboard identifies camera and replay data, partial coverage and fallback when observations expire.
 - **Shadow pilot.** CrowdGuard publishes warnings and gate proposals for review. Camera-backed forecasts need independent venue measurements before operational use.
 
@@ -131,6 +132,9 @@ http://localhost:8001/static/index.html
 | `CROWDGUARD_VISION_TOKEN` | Unset | Bearer token for external observation ingestion. Keep the value outside the repository. |
 | `CROWDGUARD_ADVISORY_WEBHOOK_URL` | Unset | Approved destination for live or recorded shadow advisories when the relay is started with `--send`. [Advisory delivery](docs/pilot-alert-delivery.md) |
 | `CROWDGUARD_LOG_SCENE_NOTES` | `0` | Set to `1` to save live SmolVLM2 notes in the local dashboard Activity log. [Scene notes](docs/pilot-scene-notes.md) |
+| `CROWDGUARD_METRIC_DEPTH_CONFIG` | Unset | Path to the optional local, calibration-bound ONNX configuration for a shadow-pilot camera. [Metric depth](docs/pilot-metric-depth.md) |
+| `CROWDGUARD_METRIC_DEPTH_MODE` | `compare` | Compare positions, screen off-floor detections, or fuse eligible depth positions. |
+| `CROWDGUARD_METRIC_DEPTH_TIMEOUT_SEC` | `0.15` | Inference deadline for screen or fuse, from 0.01 to 1 second. |
 | `CROWDGUARD_CALIBRATION_PATH` | `backend/data/vision_calibration.json` | Location of the local calibration file. Set an approved path outside the checkout for a venue pilot. |
 | `CROWDGUARD_CAMERA_REGISTRY` | Unset | Path to the priority-ordered calibrations for external multi-camera shadow mode. |
 | `CROWD_VENUE_LAYOUT` | Unset | Path to the venue layout JSON. |

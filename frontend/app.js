@@ -1342,6 +1342,11 @@ async function runVisionCommand(path, options, accepted, successMessage) {
         const response = await fetch(path, { method: 'POST', ...options });
         const data = await response.json();
         if (!response.ok || !accepted.includes(data.status)) {
+            if (data.metric_depth?.status === 'unavailable') {
+                updateMetricDepthStatus(data.metric_depth);
+                visionCommandStatus.textContent = 'Metric depth could not start. Check the pilot preflight.';
+                return;
+            }
             const detail = data.detail || data.message;
             visionCommandStatus.textContent = typeof detail === 'string' ? detail : 'Vision command was rejected.';
             return;
@@ -1479,6 +1484,46 @@ if (btnScanVideo) {
 // VISION DASHBOARD UPDATE
 // ═══════════════════════════════════════════════════════════════════
 
+function updateMetricDepthStatus(depth, captureSource) {
+    const element = document.getElementById('vision-depth-status');
+    if (!element) return;
+
+    element.hidden = depth?.configured !== true || captureSource === 'replay' || depth.status === 'skipped_replay';
+    if (element.hidden) {
+        element.textContent = '';
+        return;
+    }
+
+    const modes = { compare: 'Compare', screen: 'Screen', fuse: 'Fuse' };
+    const states = {
+        pending: 'Waiting for camera',
+        ready: 'Waiting for a sample',
+        degraded: depth.mode === 'compare' ? 'Comparison unavailable' : 'Using homography',
+        unavailable: 'Unavailable',
+    };
+    const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+    const parts = ['Metric depth'];
+    if (Object.hasOwn(modes, depth.mode)) parts.push(modes[depth.mode]);
+
+    const frames = count(depth.frames_sampled);
+    if (depth.status !== 'ready' || frames === 0) {
+        parts.push(Object.hasOwn(states, depth.status) ? states[depth.status] : 'Unavailable');
+    }
+    if (depth.status === 'ready' || depth.status === 'degraded') {
+        if (frames > 0 && depth.mode === 'compare') {
+            parts.push(`${count(depth.people_projected)} / ${count(depth.people_evaluated)} projected`);
+            if (Number.isFinite(depth.mean_projected_shift_m) && depth.mean_projected_shift_m >= 0) {
+                parts.push(`${depth.mean_projected_shift_m.toFixed(2)} m mean shift`);
+            }
+        }
+        if (frames > 0 && depth.mode === 'fuse') parts.push(`${count(depth.people_fused)} fused`);
+        if (frames > 0 && depth.mode !== 'compare') parts.push(`${count(depth.people_rejected)} excluded`);
+        if (count(depth.people_fallback) > 0) parts.push(`${depth.people_fallback} fallbacks`);
+        if (count(depth.frames_skipped_busy) > 0) parts.push(`${depth.frames_skipped_busy} busy skips`);
+    }
+    element.textContent = parts.join(' · ');
+}
+
 function updateVisionDashboard(data) {
     if (!data) return;
 
@@ -1491,6 +1536,7 @@ function updateVisionDashboard(data) {
 
     const healthEl = document.getElementById('vision-capture-health');
     const health = data.capture_health;
+    updateMetricDepthStatus(health?.metric_depth, health?.source);
     if (healthEl) {
         healthEl.hidden = !health?.source;
         if (health?.source) {

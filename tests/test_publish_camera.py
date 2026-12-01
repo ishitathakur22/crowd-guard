@@ -166,14 +166,23 @@ def test_publisher_rejects_cleartext_remote_targets_before_creating_transport(mo
         publish_camera.ObservationPublisher("http://camera-server.example", "fixture-token", CALIBRATION)
 
 
-def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_depth", [False, True])
+def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch, capsys, with_depth):
     from backend.vision import pipeline
 
     config = tmp_path / "camera.json"
     config.write_text('{"grid_width":8.0,"grid_height":6}', encoding="utf-8-sig")
     weights = tmp_path / "model.pt"
     weights.touch()
-    state = SimpleNamespace(shutdown=False, options=None)
+    state = SimpleNamespace(shutdown=False, options=None, prepared_camera=None)
+    options = {}
+    if with_depth:
+        venue = tmp_path / "venue.json"
+        venue.write_text(json.dumps({"width": 8, "height": 6, "walls": [[4, 3]], "exits": [[7, 5]],
+                                     "gates": [{"id": "gate", "position": [1, 1], "line": [[1, 0], [1, 2]],
+                                                "inward": [1, 0]}]}), encoding="utf-8")
+        options = {"metric_depth_config": tmp_path / "depth.json", "metric_depth_mode": "fuse",
+                   "metric_depth_venue": venue, "metric_depth_timeout": 0.5}
     transport = RecordRequests()
     monkeypatch.setattr(publish_camera, "build_opener", lambda *args: transport)
 
@@ -190,6 +199,13 @@ def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch):
         def initialize(self):
             return {"loaded": True, "device": "cpu"}
 
+        def prepare_metric_depth(self, camera_id):
+            state.prepared_camera = camera_id
+            return True
+
+        def metric_depth_status(self):
+            return {"status": "ready", "mode": "fuse"}
+
         def prepare(self):
             pass
 
@@ -204,7 +220,7 @@ def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch):
             self.on_observation_lost("first")
 
     monkeypatch.setattr(pipeline, "VisionPipeline", FixturePipeline)
-    asyncio.run(publish_camera.publish_camera(2, config, weights, "https://localhost", "dummy-token"))
+    asyncio.run(publish_camera.publish_camera(2, config, weights, "https://localhost", "dummy-token", **options))
 
     assert state.options["include_traffic"] is False
     assert state.options["include_scene_descriptions"] is False
@@ -212,3 +228,14 @@ def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch):
     assert state.options["person_weights"] == weights
     assert state.shutdown
     assert [request.method for request in transport.requests] == ["POST", "DELETE"]
+    diagnostics = capsys.readouterr().err.splitlines()
+    if with_depth:
+        assert state.prepared_camera == CALIBRATION.camera_id
+        assert state.options["metric_depth_config"] == options["metric_depth_config"]
+        assert state.options["metric_depth_mode"] == "fuse"
+        assert state.options["metric_depth_timeout"] == 0.5
+        assert state.options["metric_depth_walls"] == ((4, 3),)
+        assert [json.loads(line) for line in diagnostics] == [{"metric_depth": {"status": "ready", "mode": "fuse"}}] * 2
+    else:
+        assert state.prepared_camera is None
+        assert not diagnostics

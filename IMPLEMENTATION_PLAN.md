@@ -11,7 +11,7 @@
 - Preflight the venue and camera registry, then run the synthetic rehearsal. The pilot tools record coverage changes, compare independent staff observations, and collect replay, handoff, and staff review results in one evidence index. [Pilot setup check](docs/pilot-setup-check.md) · [Synthetic rehearsal](docs/pilot-rehearsal.md) · [Pilot evidence index](docs/pilot-evidence.md)
 - Build per-gate arrival profiles from independent training counts and score them against a separate run. The simulator and venue replay accept the resulting profile. [Measured gate arrivals](docs/pilot-gate-arrivals.md)
 - Review missing and due artifacts with the retention checker. The advisory tools preview recorded or live shadow advisories and deliver to an approved receiver when explicitly enabled. [Pilot data retention](docs/pilot-data-retention.md) · [Shadow advisory delivery](docs/pilot-alert-delivery.md)
-- Compare candidate metric-depth positions with measured floor references and the existing homography offline. SmolVLM2 produces timestamped descriptions from a structured response. Staff can opt in to local Activity logging or use the bounded scene-note recorder. [Metric-depth validation](docs/pilot-metric-depth.md) · [Scene notes](docs/pilot-scene-notes.md)
+- Run an opt-in local metric-depth model in shadow mode with a measured camera pose and a pinned ONNX file. Compare against homography, or explicitly enable floor screening or position fusion. The preflight checks the model and camera binding. The offline evaluator and evidence index report paired error against held-out floor points. SmolVLM2 produces structured, timestamped descriptions for optional local Activity logging and scene-note recording. [Metric depth](docs/pilot-metric-depth.md) · [Scene notes](docs/pilot-scene-notes.md)
 
 #### Field inputs and decisions
 
@@ -19,7 +19,7 @@
 | --- | --- |
 | Camera, gate, and forecast accuracy | A measured floor plan, gate and exit geometry, camera calibration with independent check points, permitted footage, separate gate training and holdout counts, and synchronized staff counts, congestion notes, and position or handoff labels. Agree on pilot acceptance targets and data retention with the venue owner before collection. |
 | Sustained capture and recovery | The intended cameras, stream settings, and edge hardware. Measure frame drops, dashboard latency, and memory and GPU use at the intended camera count during the field trial. |
-| Optional live depth | A selected metric-depth source, measured camera pose and intrinsics, and paired held-out floor measurements. Use the measured position error and valid sample coverage to decide whether to connect depth to live fusion. |
+| Optional live depth | A compatible local model in metres, measured camera pose and intrinsics, and paired held-out floor measurements. Use position error and valid sample coverage to choose compare, screen, or fuse for the trial. |
 | Venue advisory delivery | An approved receiver and operator delivery procedure. Rehearse with a loopback receiver before connecting the venue endpoint. |
 
 The first security review and simulation optimization pass landed in `96f5b77`. Real-camera accuracy and throughput testing remain deferred to the field trial.

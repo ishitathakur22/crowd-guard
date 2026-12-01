@@ -153,6 +153,11 @@ elif ENABLE_VISION:
             grid_width=sim_engine.width,
             grid_height=sim_engine.height,
             calibration_path=os.environ.get("CROWDGUARD_CALIBRATION_PATH"),
+            metric_depth_config=os.environ.get("CROWDGUARD_METRIC_DEPTH_CONFIG") or None,
+            metric_depth_mode=os.environ.get("CROWDGUARD_METRIC_DEPTH_MODE", "compare"),
+            metric_depth_timeout=os.environ.get("CROWDGUARD_METRIC_DEPTH_TIMEOUT_SEC", "0.15"),
+            metric_depth_allowed=sim_engine.shadow_mode,
+            metric_depth_walls=sim_engine.walls_cache,
         )
         vision_pipeline.on_observation = sim_engine.ingest_observation
         vision_pipeline.on_observation_lost = sim_engine.clear_observation
@@ -609,6 +614,11 @@ async def start_vision_pipeline(request: CameraStartRequest | None = None):
         if vision_task is not None and not vision_task.done():
             return {"status": "already_running", "mode": vision_pipeline.mode}
         vision_pipeline.set_source(0)
+        vision_pipeline.prepare()
+        camera_id = request.camera_id if request else "webcam:0"
+        if not await asyncio.to_thread(vision_pipeline.prepare_metric_depth, camera_id):
+            depth = vision_pipeline.metric_depth_status()
+            return {"status": "error", "detail": depth["detail"], "metric_depth": depth}
         result = await asyncio.to_thread(vision_pipeline.initialize)
         if not result["loaded"]:
             return {"status": "error", "detail": result["unavailable"]["crowd"], **result}
@@ -616,8 +626,6 @@ async def start_vision_pipeline(request: CameraStartRequest | None = None):
         if cap is None:
             return {"status": "error", "detail": "Camera could not be opened", **result}
         sim_engine.clear_observation()
-        vision_pipeline.prepare()
-        camera_id = request.camera_id if request else "webcam:0"
         vision_task = asyncio.create_task(vision_pipeline.run_capture(cap, "camera", camera_id))
         return {"status": "started", "mode": "live", **result}
 

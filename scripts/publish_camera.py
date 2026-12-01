@@ -24,6 +24,7 @@ REQUEST_TIMEOUT_SEC = 5
 LIVE_RETRY_START_SEC = 0.5
 LIVE_RETRY_MAX_SEC = 8.0
 TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+DEPTH_STATUS_INTERVAL_SEC = 15.0
 logger = logging.getLogger(__name__)
 
 
@@ -165,7 +166,9 @@ class ObservationPublisher:
         self.disconnect(self.active_session)
 
 
-async def publish_camera(source, calibration_path, weights, server, token):
+async def publish_camera(source, calibration_path, weights, server, token, *,
+                         metric_depth_config=None, metric_depth_mode="compare", metric_depth_timeout=0.15,
+                         metric_depth_venue=None):
     from backend.vision.pipeline import VisionPipeline
 
     if not weights.is_file():
@@ -176,11 +179,27 @@ async def publish_camera(source, calibration_path, weights, server, token):
                              or (isinstance(value, float) and not value.is_integer()) for value in dimensions):
         raise ValueError("Calibration needs positive integer grid_width and grid_height")
     width, height = map(int, dimensions)
+    walls = ()
+    if metric_depth_config is not None:
+        if metric_depth_venue is None and metric_depth_mode in ("screen", "fuse"):
+            raise ValueError(f"Publisher metric-depth {metric_depth_mode} mode requires --metric-depth-venue")
+        if metric_depth_venue is not None:
+            from backend.venue import VenueLayout
+
+            try:
+                venue = VenueLayout.load(metric_depth_venue)
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                raise ValueError("Publisher metric depth requires a valid venue layout") from exc
+            if (venue.width, venue.height) != (width, height):
+                raise ValueError("Metric-depth venue grid does not match the camera calibration")
+            walls = venue.walls
 
     pipeline = VisionPipeline(
         source=source, grid_width=width, grid_height=height,
         calibration_path=calibration_path, person_weights=weights, include_traffic=False,
         include_scene_descriptions=False,
+        metric_depth_config=metric_depth_config, metric_depth_mode=metric_depth_mode,
+        metric_depth_timeout=metric_depth_timeout, metric_depth_walls=walls,
     )
     publisher = None
     try:
@@ -189,6 +208,20 @@ async def publish_camera(source, calibration_path, weights, server, token):
             raise ValueError("The publisher needs a camera-bound calibration with measured coverage")
         publisher = ObservationPublisher(server, token, calibration)
         pipeline.on_observation = publisher.publish_live
+        if metric_depth_config is not None:
+            if not await asyncio.to_thread(pipeline.prepare_metric_depth, calibration.camera_id):
+                raise ValueError(pipeline.metric_depth_status()["detail"])
+            next_depth_status = 0.0
+
+            def publish_with_depth_status(frame):
+                nonlocal next_depth_status
+                publisher.publish_live(frame)
+                now = monotonic()
+                if now >= next_depth_status:
+                    print(json.dumps({"metric_depth": pipeline.metric_depth_status()}), file=sys.stderr, flush=True)
+                    next_depth_status = now + DEPTH_STATUS_INTERVAL_SEC
+
+            pipeline.on_observation = publish_with_depth_status
         pipeline.on_observation_lost = publisher.disconnect
         status = await asyncio.to_thread(pipeline.initialize)
         if not status["loaded"]:
@@ -200,6 +233,8 @@ async def publish_camera(source, calibration_path, weights, server, token):
             raise RuntimeError("Could not open the configured camera source")
         print(f"Publishing {calibration.camera_id} on {status['device']}", flush=True)
         await pipeline.run_capture(capture, "camera", calibration.camera_id, require_calibration=True)
+        if metric_depth_config is not None:
+            print(json.dumps({"metric_depth": pipeline.metric_depth_status()}), file=sys.stderr, flush=True)
         if pipeline.stream_status == "error":
             raise RuntimeError("The camera publisher stopped after a capture or delivery error")
     finally:
@@ -214,13 +249,23 @@ def main():
     parser.add_argument("--source", type=camera_source, required=True)
     parser.add_argument("--server", required=True, help="HTTPS or loopback HTTP base URL of the observation server")
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
+    parser.add_argument("--metric-depth-config", type=Path, help="local, calibration-bound metric-depth configuration")
+    parser.add_argument("--metric-depth-mode", choices=("compare", "screen", "fuse"), default="compare")
+    parser.add_argument("--metric-depth-timeout-sec", type=float, default=0.15, help="screen/fuse deadline (0.01–1 second)")
+    parser.add_argument("--metric-depth-venue", type=Path, help="venue layout for depth projection, required in screen/fuse")
     args = parser.parse_args()
+    if args.metric_depth_config is None and (args.metric_depth_mode != "compare" or args.metric_depth_venue):
+        parser.error("Metric-depth mode and venue settings require --metric-depth-config")
 
     os.environ.setdefault("YOLO_AUTOINSTALL", "False")
     os.environ.setdefault("YOLO_OFFLINE", "True")
     try:
         asyncio.run(publish_camera(args.source, args.calibration, args.weights, args.server,
-                                   os.environ.get("CROWDGUARD_VISION_TOKEN")))
+                                   os.environ.get("CROWDGUARD_VISION_TOKEN"),
+                                   metric_depth_config=args.metric_depth_config,
+                                   metric_depth_mode=args.metric_depth_mode,
+                                   metric_depth_timeout=args.metric_depth_timeout_sec,
+                                   metric_depth_venue=args.metric_depth_venue))
     except KeyboardInterrupt:
         print("Camera publisher stopped")
     except (OSError, ValueError, RuntimeError) as exc:

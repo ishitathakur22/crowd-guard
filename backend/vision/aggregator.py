@@ -191,7 +191,8 @@ class VisionAggregator:
     # ── aggregation ───────────────────────────────────────────────
 
     def aggregate(self, frame_id: int, yolo_results: list, depth_map: np.ndarray = None,
-                  vlm_analysis: dict = None, in_plan: bool = True, *, deduplicate: bool = True):
+                  vlm_analysis: dict = None, in_plan: bool = True, *, deduplicate: bool = True,
+                  include_pixels: bool = False):
         """
         Merge detections from every model into one list of grid agents.
 
@@ -213,7 +214,7 @@ class VisionAggregator:
         for det, (gx, gy) in zip(detections, mapped):
             if in_plan and not (0.0 <= gx < self.grid_width and 0.0 <= gy < self.grid_height):
                 continue
-            agents.append({
+            agent = {
                 # Stable when the caller supplies tracked detections; falls back to a
                 # positional id only when no tracker ran, which is stated in the docstring.
                 "id": det.get("track_id", f"det_{frame_id}_{len(agents)}"),
@@ -224,6 +225,9 @@ class VisionAggregator:
                 "class_name": det.get("class_name", ""),
                 "conf": det.get("conf", 0.0),
                 "tracked": det.get("track_id") is not None,
-            })
+            }
+            if include_pixels:
+                agent["pixel"] = det["center"]
+            agents.append(agent)
 
         return agents

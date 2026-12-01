@@ -227,6 +227,25 @@ def test_capture_health_bounds_latency_and_refreshes_in_status_and_stream(camera
         asyncio.run(main.broadcast_vision_state())
 
 
+def test_live_depth_configuration_error_is_visible_after_replay(camera, monkeypatch):
+    from backend.vision.live_depth import LiveDepth
+
+    camera, _ = camera
+    camera._capture_source = "replay"
+    camera._metric_depth = LiveDepth("fixture-depth.json")
+    monkeypatch.setattr(camera, "initialize", lambda: pytest.fail("camera initialized despite the unmatched binding"))
+    monkeypatch.setattr(main, "vision_pipeline", camera)
+    monkeypatch.setattr(main, "vision_task", None)
+    monkeypatch.setattr(main, "camera_registry", None)
+    monkeypatch.setattr(main, "ENABLE_VISION", True)
+    client = TestClient(main.app, base_url="http://localhost", client=("127.0.0.1", 5000))
+
+    response = client.post("/api/vision/start", json={"camera_id": "other"}).json()
+    assert response["status"] == "error"
+    assert response["metric_depth"]["status"] == "unavailable"
+    assert "measured calibration" in response["detail"]
+
+
 def test_boxes_are_read_from_named_yolo_fields():
     class Boxes:
         xyxy = np.array([[2, 4, 8, 14], [9, 2, 12, 14]])

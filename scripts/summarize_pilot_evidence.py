@@ -131,6 +131,27 @@ def summarize_handoff_acceptance(report):
             "directions_by_status": dict(Counter(decision_status(row) for row in directions))}
 
 
+def summarize_metric_depth(report):
+    status = choice(report, "status", {"compared", "insufficient_data"})
+    sample_counts = counts(report, ("input_samples", "eligible_samples"))
+    paired = report.get("paired")
+    paired_count = counts(paired, ("samples",))["samples"]
+    if (not paired_count <= sample_counts["eligible_samples"] <= sample_counts["input_samples"]
+            or (status == "compared") != (paired_count > 0)):
+        raise ValueError("Inconsistent metric-depth sample counts or status")
+    comparison = {"paired_samples": paired_count}
+    for key in ("homography", "metric_depth"):
+        errors = paired.get(key)
+        if counts(errors, ("scored_samples",))["scored_samples"] != paired_count:
+            raise ValueError("Metric-depth comparison needs the same samples for both methods")
+        rmse = errors.get("rmse_m")
+        valid = (type(rmse) in (int, float) and 0 <= rmse < float("inf")) if paired_count else rmse is None
+        if not valid:
+            raise ValueError("Invalid paired metric-depth comparison RMSE")
+        comparison[f"{key}_rmse_m"] = rmse
+    return {"status": status, **sample_counts, **comparison}
+
+
 def summarize_file(path, summarize):
     if path is None:
         return {"status": "missing"}
@@ -142,7 +163,7 @@ def summarize_file(path, summarize):
 
 
 def summarize_evidence(*, rehearsal=None, preflight=None, replay_acceptance=None, staff_review=None, advisory_review=None,
-                       coverage_review=None, handoff_acceptance=None):
+                       coverage_review=None, handoff_acceptance=None, metric_depth_review=None):
     sources = {
         "synthetic_rehearsal": (rehearsal, summarize_rehearsal),
         "setup_preflight": (preflight, summarize_preflight),
@@ -154,6 +175,8 @@ def summarize_evidence(*, rehearsal=None, preflight=None, replay_acceptance=None
         sources["coverage_review"] = (coverage_review, summarize_coverage_review)
     if handoff_acceptance is not None:
         sources["handoff_acceptance"] = (handoff_acceptance, summarize_handoff_acceptance)
+    if metric_depth_review is not None:
+        sources["metric_depth_review"] = (metric_depth_review, summarize_metric_depth)
     evidence = {}
     for name, (path, summarize) in sources.items():
         try:
@@ -176,13 +199,14 @@ def main():
     parser.add_argument("--advisory-review", type=Path, help="JSON from review_pilot_advisories.py")
     parser.add_argument("--coverage-review", type=Path, help="JSON from summarize_pilot_coverage.py")
     parser.add_argument("--handoff-acceptance", type=Path, help="JSON from check_handoff_report.py")
+    parser.add_argument("--metric-depth-review", type=Path, help="paired floor position JSON from eval_metric_depth.py")
     parser.add_argument("--out", type=Path, help="new JSON file (default: stdout)")
     args = parser.parse_args()
     try:
         summary = summarize_evidence(rehearsal=args.rehearsal, preflight=args.preflight,
                                      replay_acceptance=args.replay_acceptance, staff_review=args.staff_review,
                                      advisory_review=args.advisory_review, coverage_review=args.coverage_review,
-                                     handoff_acceptance=args.handoff_acceptance)
+                                     handoff_acceptance=args.handoff_acceptance, metric_depth_review=args.metric_depth_review)
         document = json.dumps(summary, indent=2, allow_nan=False) + "\n"
         if args.out is None:
             print(document, end="")

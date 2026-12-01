@@ -77,7 +77,7 @@ Submit measured floor correspondences to `POST /api/vision/calibration` while ca
 
 Send independent `check_points_img` and `check_points_grid` to quantify projection error. Check `fusion_ready`, `calibration_revision` and `check_rmse_m` in the response, and compare the error with the trial's agreed threshold. Start the webcam via `POST /api/vision/start` with the same `camera_id`. For a clip from that fixed camera, send `camera_id` alongside `paths` to `POST /api/vision/scan-video`. The capture reports preview until camera identity and decoded resolution match the saved calibration.
 
-When evaluating a candidate metric-depth source, use independent held-out floor points to compare its positions with the fitted homography. [Metric-depth validation](pilot-metric-depth.md)
+To run a local metric-depth model, bind it to the measured camera calibration and start in compare mode. Score both methods against independent held-out floor points. [Live metric depth and evaluation](pilot-metric-depth.md)
 
 An approved external capture adapter can send person foot positions in venue grid coordinates to `POST /ingest/vision`. Send the bearer token with `camera_id`, `session_id`, a rising `sequence`, capture `timestamp` in Unix seconds, the calibrated `frame_size`, `calibration_revision` and `detections`. Each detection carries `x`, `y`, `confidence` and optional `track_id`. An empty list represents a valid empty frame. End the session with `DELETE /ingest/vision/{session_id}` when capture stops.
 

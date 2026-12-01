@@ -107,6 +107,37 @@ def test_extensions_index_coverage_and_handoff_decisions_without_camera_details(
     assert "private" not in json.dumps(summary)
 
 
+def metric_depth_report(paired, status="compared"):
+    return {
+        "status": status, "camera_id": "private camera", "input_samples": 5, "eligible_samples": 4,
+        "paired": {"samples": paired, "homography": {"scored_samples": paired, "rmse_m": 0.22 if paired else None},
+                   "metric_depth": {"scored_samples": paired, "rmse_m": 0.13 if paired else None}},
+        "samples": [{"reference_grid": [2, 3]}],
+    }
+
+
+def test_index_includes_metric_depth_paired_errors_and_input_hash(tmp_path):
+    path = write_report(tmp_path / "depth.json", metric_depth_report(3))
+    summary = summarize_evidence(metric_depth_review=path)
+    assert summary["evidence"]["metric_depth_review"] == {
+        "status": "compared", "input_samples": 5, "eligible_samples": 4, "paired_samples": 3,
+        "homography_rmse_m": 0.22, "metric_depth_rmse_m": 0.13, "sha256": sha256(path.read_bytes()).hexdigest(),
+    }
+    assert "private" not in json.dumps(summary)
+
+    path = write_report(path, metric_depth_report(0, "insufficient_data"))
+    result = summarize_evidence(metric_depth_review=path)["evidence"]["metric_depth_review"]
+    assert result["status"] == "insufficient_data"
+    assert result["paired_samples"] == 0 and result["metric_depth_rmse_m"] is None
+
+
+@pytest.mark.parametrize("paired", [0, 5])
+def test_index_rejects_inconsistent_metric_depth_sample_counts(tmp_path, paired):
+    path = write_report(tmp_path / "depth.json", metric_depth_report(paired))
+    with pytest.raises(ValueError, match="Inconsistent metric-depth sample counts"):
+        summarize_evidence(metric_depth_review=path)
+
+
 @pytest.mark.parametrize(("changes", "message"), [
     ({"format_version": True}, "version 1"),
     ({"staff_samples": True}, "nonnegative count"),

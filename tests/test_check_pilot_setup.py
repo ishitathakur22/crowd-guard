@@ -1,5 +1,6 @@
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -133,3 +134,33 @@ def test_preflight_cli_exits_with_decision_and_preserves_existing_report(pilot_f
 def test_preflight_rejects_nonfinite_projection_limit(pilot_files):
     with pytest.raises(ValueError, match="RMSE limit must be finite and nonnegative"):
         check_pilot_setup.check_setup(*pilot_files, max_calibration_rmse_m=float("nan"))
+
+
+def test_metric_depth_preflight_loads_each_requested_camera_and_reports_digest(pilot_files, tmp_path, monkeypatch):
+    from backend.vision.metric_depth import MetricDepth
+
+    path = tmp_path / "east-depth.json"
+    models = []
+    probes = []
+
+    def load(config, calibration):
+        models.append((config, calibration.camera_id, calibration.frame_size))
+        return SimpleNamespace(model_sha256="a" * 64, check_model=lambda: probes.append(calibration.camera_id))
+
+    monkeypatch.setattr(MetricDepth, "from_file", load)
+    report = preflight(pilot_files, metric_depth_configs=[("east", path)])
+
+    assert models == [(path, "east", (100, 60))]
+    assert probes == ["east"]
+    assert report["metric_depth"] == [{"camera_id": "east", "status": "probed", "model_sha256": "a" * 64,
+                                       "calibration_revision": report["cameras"][1]["calibration_revision"]}]
+    assert str(path) not in json.dumps(report)
+
+
+@pytest.mark.parametrize(("entries", "message"), [
+    ([("typo", "depth.json")], "unknown cameras"),
+    ([("west", "one.json"), ("west", "two.json")], "only one metric-depth config"),
+])
+def test_metric_depth_preflight_rejects_unknown_or_duplicate_camera_before_loading(pilot_files, entries, message):
+    with pytest.raises(ValueError, match=message):
+        preflight(pilot_files, metric_depth_configs=entries)

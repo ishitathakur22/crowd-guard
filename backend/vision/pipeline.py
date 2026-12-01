@@ -19,6 +19,7 @@ from ..observations import ObservationFrame, ObservationPerson
 from .aggregator import VisionAggregator
 from .calibration import CameraCalibration
 from .capture import LiveCapture
+from .live_depth import DEPTH_TIMEOUT_SEC, LiveDepth
 from .model_manager import model_manager
 from .models import YOLOWorker
 from .vlm import LiveSceneVLM, VLM_ENABLED_FILE
@@ -67,7 +68,8 @@ class VisionPipeline:
 
     def __init__(self, source=0, grid_width=100.0, grid_height=100.0, *,
                  calibration_path=None, person_weights=None, include_traffic=True,
-                 include_scene_descriptions=True):
+                 include_scene_descriptions=True, metric_depth_config=None, metric_depth_mode="compare",
+                 metric_depth_timeout=DEPTH_TIMEOUT_SEC, metric_depth_allowed=True, metric_depth_walls=()):
         if calibration_path is not None:
             self.CALIBRATION_FILE = Path(calibration_path)
         self.source = source
@@ -81,6 +83,8 @@ class VisionPipeline:
         self._init_lock = threading.Lock()
         self._stop_requested = asyncio.Event()
         self._calibration_epoch = 0
+        self._metric_depth = LiveDepth(metric_depth_config, mode=metric_depth_mode, timeout=metric_depth_timeout,
+                                      allowed=metric_depth_allowed, walls=metric_depth_walls)
 
         self.workers = {
             "crowd": YOLOWorker(str(person_weights or WEIGHTS_DIR / "yolov8n.pt"),
@@ -228,6 +232,15 @@ class VisionPipeline:
         self._reconnect_successes = 0
         self._latest_capture_monotonic = None
         self._capture_latency_ms = deque(maxlen=CAPTURE_LATENCY_WINDOW)
+        self._metric_depth.reset()
+
+    def prepare_metric_depth(self, camera_id):
+        """Validate an opt-in depth model before opening a live camera."""
+        self._capture_source = "camera"
+        return self._metric_depth.prepare(camera_id, self.calibration)
+
+    def metric_depth_status(self):
+        return self._metric_depth.status(self.calibration, replay=self._capture_source == "replay")
 
     def capture_health(self):
         """Snapshot one local capture or replay, including time since the latest observation."""
@@ -245,6 +258,7 @@ class VisionPipeline:
             "capture_to_observation_p95_ms": p95,
             "latency_sample_count": len(samples),
             "hardware_dropped_frames": None,
+            "metric_depth": self.metric_depth_status(),
         }
 
     async def open_capture(self, source):
@@ -258,6 +272,7 @@ class VisionPipeline:
             self.fps = 0.0
             self.last_vlm_analysis = None
             self._scene_session = None
+            self._metric_depth.invalidate_session()
             if session_id is not None and self.on_observation_lost is not None:
                 self.on_observation_lost(session_id)
             if self.on_vision_update is not None:
@@ -301,12 +316,15 @@ class VisionPipeline:
         self.prepare()
         replay = _is_replay_source(self.source)
         self._capture_source = "replay" if replay else "camera"
+        camera_id = "unbound-replay" if replay else f"webcam:{self.source}"
+        if not replay and not await asyncio.to_thread(self.prepare_metric_depth, camera_id):
+            self._status("unavailable")
+            return
         cap = await self.open_capture(self.source)
         if cap is None:
             self._status("unavailable")
             return
-        await self.run_capture(cap, "replay" if replay else "camera",
-                               "unbound-replay" if replay else f"webcam:{self.source}")
+        await self.run_capture(cap, "replay" if replay else "camera", camera_id)
 
     async def run_capture(self, cap, source, camera_id, *, realtime=True, require_calibration=False):
         """Process an open source. Capture time and inference completion use distinct clocks."""
@@ -423,11 +441,21 @@ class VisionPipeline:
                 aggregator = calibration.aggregator if calibration else preview
                 # Only the person detector contributes. Its NMS and tracking
                 # resolve boxes, including distinct pedestrians that overlap.
-                agents = aggregator.aggregate(self.frame_count, results[0], deduplicate=False)
+                metric_depth = source == "camera" and self._metric_depth.configured
+                agents = aggregator.aggregate(self.frame_count, results[0], deduplicate=False,
+                                              include_pixels=metric_depth)
+                agents = [det for det in agents if det["class_id"] == 0
+                          and (calibration is None or calibration.contains(det["x"], det["y"]))]
+                if metric_depth:
+                    agents = await self._metric_depth.apply(frame, calibration, agents)
+                    if self._stop_requested.is_set():
+                        break
+                    if mapping[0] != self._calibration_epoch:
+                        self._metric_depth.invalidate_session()
+                        continue
                 people = tuple(
                     ObservationPerson(det["x"], det["y"], det["id"] if det["tracked"] else None, det["conf"])
                     for det in agents
-                    if det["class_id"] == 0 and (not calibration or calibration.contains(det["x"], det["y"]))
                 )
                 now = time.monotonic()
                 observation = ObservationFrame(
@@ -498,3 +526,4 @@ class VisionPipeline:
     def stop(self):
         """Request shutdown; the capture task releases its device after the last read."""
         self._stop_requested.set()
+        self._metric_depth.invalidate_session()
