@@ -45,6 +45,7 @@ PILOT_MODE = (
     or bool(CAMERA_REGISTRY_PATH)
 )
 VISION_TOKEN = os.environ.get("CROWDGUARD_VISION_TOKEN")
+LOG_SCENE_NOTES = os.environ.get("CROWDGUARD_LOG_SCENE_NOTES", "").strip().lower() in ("1", "true", "yes")
 
 
 @asynccontextmanager
@@ -113,6 +114,24 @@ def _build_engine():
 
 sim_engine = _build_engine()
 
+
+async def _record_scene_description(scene):
+    if not LOG_SCENE_NOTES or not isinstance(scene, dict):
+        return
+    camera_id, captured_at, summary = (scene.get(key) for key in ("camera_id", "captured_at", "summary"))
+    if (not isinstance(camera_id, str) or not 1 <= len(camera_id) <= 200
+            or not camera_id.strip() or not camera_id.isprintable() or "://" in camera_id
+            or type(captured_at) not in (int, float) or not 0 <= captured_at < float("inf")
+            or not isinstance(summary, str) or not summary.strip()):
+        return
+    summary = " ".join(summary.split())[:400]
+    await asyncio.to_thread(
+        sim_engine.autopilot.record, "scene_description", "system",
+        f"Machine-generated scene note for {camera_id}. {summary}", sim_engine.sim_time,
+        details={"camera_id": camera_id, "captured_at_unix_sec": captured_at, "machine_generated": True},
+    )
+
+
 # Initialize Vision Pipeline conditionally
 vision_pipeline = None
 camera_registry = None
@@ -137,6 +156,7 @@ elif ENABLE_VISION:
         )
         vision_pipeline.on_observation = sim_engine.ingest_observation
         vision_pipeline.on_observation_lost = sim_engine.clear_observation
+        vision_pipeline.on_scene_description = _record_scene_description
 
         def _handle_vision_update(data: dict):
             global latest_vision_update

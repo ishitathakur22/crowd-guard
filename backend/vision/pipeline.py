@@ -18,6 +18,7 @@ import cv2
 from ..observations import ObservationFrame, ObservationPerson
 from .aggregator import VisionAggregator
 from .calibration import CameraCalibration
+from .capture import LiveCapture
 from .model_manager import model_manager
 from .models import YOLOWorker
 from .vlm import LiveSceneVLM, VLM_ENABLED_FILE
@@ -28,6 +29,35 @@ VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
 LIVE_RETRY_SEC = 0.5
 SCENE_DESCRIPTION_INTERVAL_SEC = 15
 CAPTURE_LATENCY_WINDOW = 120
+
+
+def _is_replay_source(source):
+    return isinstance(source, (str, os.PathLike)) and "://" not in os.fspath(source) and Path(source).is_file()
+
+
+def _open_replay(source):
+    cap = cv2.VideoCapture(os.fspath(source))
+    if cap.isOpened():
+        return cap
+    cap.release()
+    return None
+
+
+async def _close_capture(cap):
+    if isinstance(cap, LiveCapture):
+        await cap.close()
+    else:
+        await asyncio.to_thread(cap.release)
+
+
+async def _read_replay_frame(cap):
+    read = asyncio.create_task(asyncio.to_thread(cap.read))
+    try:
+        return await asyncio.shield(read)
+    except asyncio.CancelledError:
+        # A caller cancelling replay must still wait before releasing the handle.
+        await asyncio.gather(read, return_exceptions=True)
+        raise
 
 
 class VisionPipeline:
@@ -64,6 +94,7 @@ class VisionPipeline:
         self.on_observation = None
         self.on_observation_lost = None
         self.on_vision_update = None
+        self.on_scene_description = None
         self.fps = 0.0
         self.frame_count = 0
         self.total_frames = 0
@@ -216,13 +247,10 @@ class VisionPipeline:
             "hardware_dropped_frames": None,
         }
 
-    @staticmethod
-    async def open_capture(source):
-        cap = await asyncio.to_thread(cv2.VideoCapture, source)
-        if cap.isOpened():
-            return cap
-        cap.release()
-        return None
+    async def open_capture(self, source):
+        if _is_replay_source(source):
+            return await asyncio.to_thread(_open_replay, source)
+        return await LiveCapture.open(source, self._stop_requested if self.running else None)
 
     def _status(self, status, session_id=None):
         self.stream_status = status
@@ -265,11 +293,13 @@ class VisionPipeline:
             self.last_vlm_analysis = {
                 "summary": summary, "captured_at": observation.captured_at, "camera_id": observation.camera_id,
             }
+            if self.on_scene_description is not None:
+                await self.on_scene_description(self.last_vlm_analysis)
 
     async def start(self):
         """Process the configured source. Kept for direct callers."""
         self.prepare()
-        replay = isinstance(self.source, (str, os.PathLike)) and Path(self.source).is_file()
+        replay = _is_replay_source(self.source)
         self._capture_source = "replay" if replay else "camera"
         cap = await self.open_capture(self.source)
         if cap is None:
@@ -296,17 +326,21 @@ class VisionPipeline:
         end_status = "ended"
 
         try:
+            native_fps = 30
             if source == "replay":
                 total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
                 if isfinite(total_frames) and total_frames > 0:
                     self.total_frames = int(total_frames)
-            native_fps = cap.get(cv2.CAP_PROP_FPS)
-            if not 0 < native_fps < 1000:
-                native_fps = 30
+                reported_fps = cap.get(cv2.CAP_PROP_FPS)
+                if 0 < reported_fps < 1000:
+                    native_fps = reported_fps
             self.workers["crowd"].reset_tracking()
             self._status("connecting")
             while not self._stop_requested.is_set():
-                ok, frame = await asyncio.to_thread(cap.read)
+                if isinstance(cap, LiveCapture):
+                    ok, frame = await cap.read(self._stop_requested)
+                else:
+                    ok, frame = await _read_replay_frame(cap)
                 if self._stop_requested.is_set():
                     break
                 if not ok or frame is None:
@@ -314,10 +348,14 @@ class VisionPipeline:
                         break
                     self._read_failures += 1
                     self._status("disconnected", session_id)
-                    cap.release()
+                    self.cap = None
+                    await _close_capture(cap)
                     cap = None
                     while cap is None and not self._stop_requested.is_set():
-                        await asyncio.sleep(LIVE_RETRY_SEC)
+                        try:
+                            await asyncio.wait_for(self._stop_requested.wait(), timeout=LIVE_RETRY_SEC)
+                        except TimeoutError:
+                            pass
                         if not self._stop_requested.is_set():
                             self._reconnect_attempts += 1
                             cap = await self.open_capture(self.source)
@@ -425,7 +463,7 @@ class VisionPipeline:
             logger.exception("Vision capture failed")
         finally:
             if cap is not None:
-                cap.release()
+                await _close_capture(cap)
             self.cap = None
             self.running = False
             self.mode = "idle"

@@ -3,12 +3,15 @@
 import argparse
 import asyncio
 from dataclasses import asdict
+from http.client import IncompleteRead
 from ipaddress import ip_address
 import json
 import logging
 import os
 from pathlib import Path
+from ssl import SSLCertVerificationError
 import sys
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -18,6 +21,9 @@ sys.path.insert(0, str(ROOT))
 
 DEFAULT_WEIGHTS = ROOT / "weights" / "yolov8n.pt"
 REQUEST_TIMEOUT_SEC = 5
+LIVE_RETRY_START_SEC = 0.5
+LIVE_RETRY_MAX_SEC = 8.0
+TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 logger = logging.getLogger(__name__)
 
 
@@ -51,6 +57,10 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class TransientDeliveryError(RuntimeError):
+    """The server may have committed the request even when its reply was lost."""
+
+
 class ObservationPublisher:
     """Send one observation at a time. Slow requests apply backpressure to capture."""
 
@@ -62,6 +72,8 @@ class ObservationPublisher:
         self.calibration = calibration
         self.active_session = None
         self.opener = build_opener(ProxyHandler({}), _NoRedirect())
+        self._retry_after = 0.0
+        self._retry_delay = 0.0
 
     def _request(self, method, url, status, payload=None):
         headers = {"Authorization": self.authorization, "Accept": "application/json"}
@@ -74,10 +86,25 @@ class ObservationPublisher:
             with self.opener.open(request, timeout=REQUEST_TIMEOUT_SEC) as response:
                 body = json.loads(response.read(4096))
         except HTTPError as exc:
-            exc.close()
-            raise RuntimeError(f"Observation server rejected {method} (HTTP {exc.code})") from None
-        except (URLError, OSError):
-            raise RuntimeError(f"Could not reach the observation server for {method}") from None
+            code = exc.code
+            with exc:
+                if code == 503:
+                    try:
+                        problem = json.loads(exc.read(4096))
+                    except (OSError, ValueError, IncompleteRead):
+                        problem = None
+                    if isinstance(problem, dict) and problem.get("detail") == "External observation ingest is disabled":
+                        raise RuntimeError("External observation ingest is disabled on the server") from None
+            error = TransientDeliveryError if code in TRANSIENT_HTTP_STATUSES else RuntimeError
+            raise error(f"Observation server rejected {method} (HTTP {code})") from None
+        except URLError as exc:
+            if isinstance(exc.reason, SSLCertVerificationError):
+                raise RuntimeError("Could not verify the observation server's TLS certificate") from None
+            raise TransientDeliveryError(f"Could not reach the observation server for {method}") from None
+        except SSLCertVerificationError:
+            raise RuntimeError("Could not verify the observation server's TLS certificate") from None
+        except (OSError, IncompleteRead):
+            raise TransientDeliveryError(f"Could not reach the observation server for {method}") from None
         except ValueError:
             raise RuntimeError("Invalid response from the observation server") from None
         if not isinstance(body, dict) or body.get("status") != status:
@@ -101,6 +128,26 @@ class ObservationPublisher:
             "calibration_revision": calibration.revision,
             "detections": [asdict(person) for person in frame.people],
         })
+
+    def publish_live(self, frame):
+        """Resume on a newer capture after temporary network or server failures."""
+        if monotonic() < self._retry_after:
+            return
+        try:
+            self.publish(frame)
+        except TransientDeliveryError as exc:
+            if not self._retry_delay:
+                logger.warning("Camera delivery interrupted. Will retry with a fresh observation. %s", exc)
+                self._retry_delay = LIVE_RETRY_START_SEC
+            else:
+                self._retry_delay = min(self._retry_delay * 2, LIVE_RETRY_MAX_SEC)
+            # Leave the camera session open. Never retry a particular frame since
+            # the server may already have advanced its sequence on the first POST.
+            self._retry_after = monotonic() + self._retry_delay
+        else:
+            if self._retry_delay:
+                logger.info("Camera delivery recovered")
+                self._retry_after = self._retry_delay = 0.0
 
     def disconnect(self, session_id):
         if session_id is None or self.active_session != session_id:
@@ -141,7 +188,7 @@ async def publish_camera(source, calibration_path, weights, server, token):
         if calibration is None:
             raise ValueError("The publisher needs a camera-bound calibration with measured coverage")
         publisher = ObservationPublisher(server, token, calibration)
-        pipeline.on_observation = publisher.publish
+        pipeline.on_observation = publisher.publish_live
         pipeline.on_observation_lost = publisher.disconnect
         status = await asyncio.to_thread(pipeline.initialize)
         if not status["loaded"]:

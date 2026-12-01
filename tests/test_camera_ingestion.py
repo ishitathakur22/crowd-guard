@@ -200,8 +200,10 @@ def test_capture_health_tracks_disconnect_recovery_and_stop(camera, monkeypatch)
 
 def test_capture_health_bounds_latency_and_refreshes_in_status_and_stream(camera, monkeypatch):
     camera, _ = camera
+    now = 125.125
+    monkeypatch.setattr(vision_module, "time", SimpleNamespace(monotonic=lambda: now))
     camera._capture_latency_ms.extend(range(130))
-    camera._latest_capture_monotonic = time.monotonic() - 3
+    camera._latest_capture_monotonic = 122.0
     monkeypatch.setattr(main, "vision_pipeline", camera)
     monkeypatch.setattr(main, "ENABLE_VISION", True)
     monkeypatch.setattr(main, "latest_vision_update", {"stream_status": "disconnected"})
@@ -209,17 +211,17 @@ def test_capture_health_bounds_latency_and_refreshes_in_status_and_stream(camera
     health = client.get("/api/vision/status").json()["capture_health"]
     assert health["latency_sample_count"] == 120
     assert health["capture_to_observation_p95_ms"] == 123
-    assert health["latest_frame_age_sec"] >= 3
+    assert health["latest_frame_age_sec"] == 3.125
 
     async def publish(update):
         assert update["type"] == "vision_update"
         assert update["data"]["stream_status"] == "disconnected"
         streamed = update["data"]["capture_health"]
         assert streamed["capture_to_observation_p95_ms"] == 123
-        assert streamed["latest_frame_age_sec"] >= health["latest_frame_age_sec"] + 1
+        assert streamed["latest_frame_age_sec"] == 4.125
         raise asyncio.CancelledError
 
-    camera._latest_capture_monotonic -= 1
+    now += 1
     monkeypatch.setattr(main, "manager", SimpleNamespace(active_connections=[object()], broadcast=publish))
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(main.broadcast_vision_state())

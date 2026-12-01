@@ -42,6 +42,8 @@ Run these commands in separate terminals with the project edge environment and t
 
 The publishers run person detection and ByteTrack and send calibrated positions and timestamps. Video decoding and inference stay with each publisher. When deploying on multiple machines, synchronize their clocks and use an HTTPS observation endpoint so that credentials and observations are encrypted in transit. The publisher accepts HTTP for loopback destinations on the same machine. For your own publisher, use the existing bearer-authenticated `POST /ingest/vision` frame format and send `DELETE /ingest/vision/{session_id}?camera_id={camera_id}` when that stream closes. [Observation request format](edge-pilot.md#calibrate-a-fixed-camera)
 
+When delivery is temporarily unavailable, the publisher backs off from 0.5 seconds up to 8 seconds and resumes with a newly captured observation. The server can expire the last frame during the interruption. Check the publisher terminal if authentication, calibration, or certificate verification stops delivery.
+
 ## Review overlap and recovery
 
 Each walkable floor cell is assigned to its highest-priority fresh camera. Only the owner's detections contribute in that cell, including an explicit empty detection frame. When an owner stops or expires, the next fresh camera covering that cell takes over. Cells with no fresh calibrated view fall back to the simulation.

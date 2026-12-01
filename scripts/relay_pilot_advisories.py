@@ -25,7 +25,7 @@ MAX_TIMEOUT_SEC = 30
 WARNING_ID = re.compile(r"pileup_[0-9]+_[0-9]+")
 
 
-def prepare_advisories(events, max_gap):
+def prepare_advisories(events, max_gap, *, event_type="crowdguard_recorded_shadow_advisory"):
     payloads = []
     for episode in warning_episodes(events, max_gap):
         if not episode.appearance_recorded:
@@ -36,7 +36,7 @@ def prepare_advisories(events, max_gap):
         identity = json.dumps([episode.warning_id, episode.coverage_sha256, first_seen], separators=(",", ":"))
         payloads.append({
             "schema_version": 1,
-            "event_type": "crowdguard_recorded_shadow_advisory",
+            "event_type": event_type,
             "advisory_id": sha256(identity.encode("utf-8")).hexdigest(),
             "warning_id": episode.warning_id,
             "first_seen_unix_sec": first_seen,
@@ -71,6 +71,12 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class WebhookDeliveryError(RuntimeError):
+    def __init__(self, message, *, retryable):
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def send_advisories(payloads, endpoint, timeout):
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     for index, payload in enumerate(payloads, start=1):
@@ -85,9 +91,15 @@ def send_advisories(payloads, endpoint, timeout):
                 pass
         except HTTPError as exc:
             exc.close()
-            raise RuntimeError(f"Webhook delivery stopped after {index - 1} acknowledged advisories (HTTP {exc.code})") from None
+            raise WebhookDeliveryError(
+                f"Webhook delivery stopped after {index - 1} acknowledged advisories (HTTP {exc.code})",
+                retryable=exc.code in (408, 429) or 500 <= exc.code < 600,
+            ) from None
         except (URLError, OSError):
-            raise RuntimeError(f"Webhook delivery stopped after {index - 1} acknowledged advisories (connection error)") from None
+            raise WebhookDeliveryError(
+                f"Webhook delivery stopped after {index - 1} acknowledged advisories (connection error)",
+                retryable=True,
+            ) from None
 
 
 def main():

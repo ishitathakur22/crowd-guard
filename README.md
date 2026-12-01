@@ -129,6 +129,8 @@ http://localhost:8001/static/index.html
 | `CROWD_SEED` | `1337` | Integer RNG seed controlling all derived simulation, physics, and ingress substreams. |
 | `CROWDGUARD_PILOT` | `0` | Set to `1` for the observation-only venue pilot. |
 | `CROWDGUARD_VISION_TOKEN` | Unset | Bearer token for external observation ingestion. Keep the value outside the repository. |
+| `CROWDGUARD_ADVISORY_WEBHOOK_URL` | Unset | Approved destination for live or recorded shadow advisories when the relay is started with `--send`. [Advisory delivery](docs/pilot-alert-delivery.md) |
+| `CROWDGUARD_LOG_SCENE_NOTES` | `0` | Set to `1` to save live SmolVLM2 notes in the local dashboard Activity log. [Scene notes](docs/pilot-scene-notes.md) |
 | `CROWDGUARD_CALIBRATION_PATH` | `backend/data/vision_calibration.json` | Location of the local calibration file. Set an approved path outside the checkout for a venue pilot. |
 | `CROWDGUARD_CAMERA_REGISTRY` | Unset | Path to the priority-ordered calibrations for external multi-camera shadow mode. |
 | `CROWD_VENUE_LAYOUT` | Unset | Path to the venue layout JSON. |

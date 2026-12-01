@@ -98,9 +98,11 @@ The observations command exports media timestamps and calibrated person position
 
 Record shadow advisories, coverage changes and camera fallback from the local dashboard and align them with staff notes. [Pilot event recording](pilot-event-recording.md)
 
-Preview the recorded advisory payloads before connecting an approved receiver. [Shadow advisory relay](pilot-alert-delivery.md)
+Preview live or recorded shadow advisory payloads before connecting an approved receiver. [Shadow advisory delivery](pilot-alert-delivery.md)
 
-The Vision Capture panel and `/api/vision/status` report processed frames, failed reads, reconnect attempts and successful reopens, and the age of the last processed frame. Counts accumulate across reconnects and reset for a new capture run or replay clip. Processing p95 uses up to 120 recent observations. For a live camera, the clock starts when OpenCV hands the decoded frame to CrowdGuard and ends when the observation is ready. For paced replay, it starts at the scheduled media time. Measure full camera-to-dashboard latency and hardware frame drops separately during the field test.
+The Vision Capture panel and `/api/vision/status` report processed frames, failed reads, reconnect attempts and successful reopens, and the age of the last processed frame. Counts accumulate across reconnects and reset for a new capture run or replay clip. Processing p95 uses up to 120 recent observations. For a live camera, the clock starts when the main process receives a decoded frame from the worker and ends when the observation is ready. For paced replay, it starts at the scheduled media time. Measure full camera-to-dashboard latency and hardware frame drops separately during the field test.
+
+Live capture runs OpenCV in a local worker process. It allows up to eight seconds to open a source and two seconds for a frame. A stalled read disconnects the current session and clears its observations. CrowdGuard stops and reaps that worker before reopening the source with a fresh tracking session. An initial open that fails reports an error so the operator can retry. Local file replay keeps its decoded media clock.
 
 | Situation | Operator and engineering check |
 | --- | --- |

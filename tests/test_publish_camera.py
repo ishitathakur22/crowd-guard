@@ -1,8 +1,9 @@
 import asyncio
 from io import BytesIO
 import json
+from ssl import SSLCertVerificationError
 from types import SimpleNamespace
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -72,6 +73,82 @@ def test_missing_post_reply_preserves_session_for_cleanup_without_leaking_token(
     publisher.close()
     assert len(transport.requests) == 1 and transport.requests[0].method == "DELETE"
     assert publisher.active_session is None
+
+
+def test_live_delivery_resumes_with_new_observations_after_lost_reply(monkeypatch, caplog):
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(publish_camera, "monotonic", lambda: clock.now)
+    publisher = publish_camera.ObservationPublisher("https://localhost", "dummy-token", CALIBRATION)
+
+    class LostFirstReply(RecordRequests):
+        def open(self, request, *, timeout):
+            if not self.requests:
+                self.requests.append(request)
+                raise URLError("transport failure with dummy-token")
+            return super().open(request, timeout=timeout)
+
+    transport = LostFirstReply()
+    publisher.opener = transport
+    publisher.publish_live(_frame(sequence=1))
+    assert publisher.active_session == "first"
+    publisher.publish_live(_frame(sequence=2))
+    clock.now += publish_camera.LIVE_RETRY_START_SEC
+    publisher.publish_live(_frame(sequence=3))
+    publisher.publish_live(_frame(sequence=4))
+
+    frames = [json.loads(request.data) for request in transport.requests]
+    assert [frame["sequence"] for frame in frames] == [1, 3, 4]
+    assert all(frame["session_id"] == "first" for frame in frames)
+    assert all(frame["detections"][0]["track_id"] == "track-2" for frame in frames)
+    assert "retry with a fresh observation" in caplog.text
+    assert "dummy-token" not in caplog.text
+
+
+def test_live_delivery_backoff_is_bounded_on_repeated_gateway_errors(monkeypatch):
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(publish_camera, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(publish_camera, "LIVE_RETRY_START_SEC", 1.0)
+    monkeypatch.setattr(publish_camera, "LIVE_RETRY_MAX_SEC", 2.0)
+    publisher = publish_camera.ObservationPublisher("https://localhost", "dummy-token", CALIBRATION)
+    tried = []
+
+    def unavailable(request, *, timeout):
+        tried.append(clock.now)
+        raise HTTPError(request.full_url, 503, "Unavailable", {}, BytesIO(b"Service unavailable"))
+
+    publisher.opener = SimpleNamespace(open=unavailable)
+    for next_frame in range(10):
+        publisher.publish_live(_frame(sequence=next_frame))
+        clock.now += 0.5
+
+    assert tried == [10.0, 11.0, 13.0]
+
+
+@pytest.mark.parametrize("code,body", [
+    (401, b'{}'), (403, b'{}'), (409, b'{"detail":"Camera and calibration revision must match"}'), (422, b'{}'),
+    (503, b'{"detail":"External observation ingest is disabled"}'),
+])
+def test_live_delivery_fails_on_permanent_server_errors(code, body):
+    publisher = publish_camera.ObservationPublisher("https://localhost", "dummy-token", CALIBRATION)
+
+    def rejected(request, *, timeout):
+        raise HTTPError(request.full_url, code, "Rejected", {}, BytesIO(body))
+
+    publisher.opener = SimpleNamespace(open=rejected)
+    with pytest.raises(RuntimeError, match=f"HTTP {code}|ingest is disabled") as exc:
+        publisher.publish_live(_frame())
+    assert not isinstance(exc.value, publish_camera.TransientDeliveryError)
+
+
+def test_live_delivery_fails_on_untrusted_tls_certificate():
+    publisher = publish_camera.ObservationPublisher("https://localhost", "dummy-token", CALIBRATION)
+
+    def untrusted(request, *, timeout):
+        raise URLError(SSLCertVerificationError("test certificate verification failure"))
+
+    publisher.opener = SimpleNamespace(open=untrusted)
+    with pytest.raises(RuntimeError, match="Could not verify the observation server's TLS certificate"):
+        publisher.publish_live(_frame())
 
 
 @pytest.mark.parametrize("server", ["https://camera-server.example", "http://localhost:8001",

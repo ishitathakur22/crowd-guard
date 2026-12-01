@@ -26,6 +26,15 @@ VLM_CHECKPOINTS = {
     "SmolVLM2-2.2B-Instruct-Q4_K_M.gguf": "0cf76814555b8665149075b74ab6b5c1d428ea1d3d01c1918c12012e8d7c9f58",
     "mmproj-SmolVLM2-2.2B-Instruct-f16.gguf": "db9a3a1648cab1ebc3af4a2b0c8145dd8faebf6f7dd7b16e7dc1842229f14ac4",
 }
+SCENE_RESPONSE_FORMAT = {
+    "type": "json_object",
+    "schema": {
+        "type": "object",
+        "properties": {"summary": {"type": "string"}},
+        "required": ["summary"],
+        "additionalProperties": False,
+    },
+}
 
 
 def download_vlm():
@@ -87,13 +96,19 @@ def _describe_image(model, data_uri):
     result = model.create_chat_completion(
         messages=[{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": data_uri}},
-            {"type": "text", "text": "Describe what is visibly happening in this image in one short sentence."},
+            {"type": "text", "text": "Describe what is visibly happening in this image in one short sentence. "
+                                     "Return a JSON object with a single field named summary."},
         ]}],
-        max_tokens=64, temperature=0,
+        response_format=SCENE_RESPONSE_FORMAT, max_tokens=96, temperature=0,
     )
-    text = result["choices"][0]["message"]["content"]
+    try:
+        content = result["choices"][0]["message"]["content"]
+        payload = json.loads(content)
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("SmolVLM2 returned an invalid scene description") from exc
+    text = payload["summary"] if isinstance(payload, dict) and payload.keys() == {"summary"} else None
     if not isinstance(text, str) or not text.strip():
-        raise RuntimeError("SmolVLM2 did not return a scene description")
+        raise RuntimeError("SmolVLM2 returned an invalid scene description")
     return " ".join(text.split())[:400]
 
 

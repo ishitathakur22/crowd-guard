@@ -10,8 +10,8 @@
 
 - Preflight the venue and camera registry, then run the synthetic rehearsal. The pilot tools record coverage changes, compare independent staff observations, and collect replay, handoff, and staff review results in one evidence index. [Pilot setup check](docs/pilot-setup-check.md) · [Synthetic rehearsal](docs/pilot-rehearsal.md) · [Pilot evidence index](docs/pilot-evidence.md)
 - Build per-gate arrival profiles from independent training counts and score them against a separate run. The simulator and venue replay accept the resulting profile. [Measured gate arrivals](docs/pilot-gate-arrivals.md)
-- Review missing and due artifacts with the read-only retention checker. The advisory relay previews recorded shadow advisories and can deliver them to an approved receiver when explicitly invoked. [Pilot data retention](docs/pilot-data-retention.md) · [Shadow advisory relay](docs/pilot-alert-delivery.md)
-- Compare candidate metric-depth positions with measured floor references and the existing homography offline. Optional SmolVLM2 scene-note recordings give staff timestamped descriptions for review alongside numeric evidence. [Metric-depth validation](docs/pilot-metric-depth.md) · [Scene notes](docs/pilot-scene-notes.md)
+- Review missing and due artifacts with the retention checker. The advisory tools preview recorded or live shadow advisories and deliver to an approved receiver when explicitly enabled. [Pilot data retention](docs/pilot-data-retention.md) · [Shadow advisory delivery](docs/pilot-alert-delivery.md)
+- Compare candidate metric-depth positions with measured floor references and the existing homography offline. SmolVLM2 produces timestamped descriptions from a structured response. Staff can opt in to local Activity logging or use the bounded scene-note recorder. [Metric-depth validation](docs/pilot-metric-depth.md) · [Scene notes](docs/pilot-scene-notes.md)
 
 #### Field inputs and decisions
 
@@ -22,7 +22,7 @@
 | Optional live depth | A selected metric-depth source, measured camera pose and intrinsics, and paired held-out floor measurements. Use the measured position error and valid sample coverage to decide whether to connect depth to live fusion. |
 | Venue advisory delivery | An approved receiver and operator delivery procedure. Rehearse with a loopback receiver before connecting the venue endpoint. |
 
-Security review and optimization follow the feature implementation pass. Real-camera accuracy and throughput testing remain deferred to the field trial.
+The first security review and simulation optimization pass landed in `96f5b77`. Real-camera accuracy and throughput testing remain deferred to the field trial.
 
 ### Phase 2 public benchmark and replay
 
@@ -34,7 +34,7 @@ Security review and optimization follow the feature implementation pass. Real-ca
 - The trajectory fitter checks interaction support in the training set and rejects duplicated observations or shared capture groups across the split. The edge audit verifies local checkpoints, interpreter packages, CUDA and ByteTrack separately. [Trajectory protocol](docs/phase2-trajectories.md) · [Edge audit](docs/phase2-edge.md)
 - Pilot reports record source hashes, runtime versions, the resolved calibration and the effective forecast settings. [Pilot inputs and reports](docs/phase2-inputs.md)
 - The Windows CUDA edge profile can provision SmolVLM2 for live scene descriptions. YOLO and SmolVLM2 both measured faster on the RTX 4060, and ByteTrack association runs on CPU. The offline vision scorer reports pedestrian precision, recall, IDF1, MOTA and identity switches from independently annotated frames. Field scores still require a labeled recording. [Edge setup](docs/edge-pilot.md#local-shadow-pilot) · [Vision evaluation](docs/vision-evaluation.md)
-- The vision dashboard and status API expose processed frame count and age, read failures, reconnect attempts and successes, and rolling processing p95. Synthetic fixtures exercise loss and recovery. [Review and recovery](docs/edge-pilot.md#review-and-recovery)
+- The vision dashboard and status API expose processed frame count and age, read failures, reconnect attempts and successes, and rolling processing p95. Live capture restarts its worker after a stalled read. External publishers back off after temporary delivery failures and resume with a fresh observation. [Review and recovery](docs/edge-pilot.md#review-and-recovery) · [External publishers](docs/multi-camera.md#start-publishers)
 - Multi-camera shadow mode accepts independent calibrated publishers through a shared registry. A priority order assigns each overlapping floor cell to one fresh source, and the dashboard displays union coverage, aggregate occupancy and individual stream status. Synthetic checks exercise overlap and loss of a single source. [Multi-camera guide](docs/multi-camera.md)
 - The server assigns venue IDs across unambiguous camera handoffs using measured positions and capture times. Registry diagnostics show walkable overlap and gaps. The handoff recorder exports fused tracks for offline scoring of ID retention, switches and misses. [Multi-camera guide](docs/multi-camera.md#follow-a-track-across-views) · [Handoff validation](docs/handoff-validation.md)
 

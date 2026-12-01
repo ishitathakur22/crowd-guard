@@ -926,7 +926,8 @@ class SimulationEngine:
             if seeded:
                 self.forecast_source = "observed" if self._coverage[walkable].all() else "mixed"
                 self.forecast_observation = {
-                    k: v for k, v in self._observation_metadata.items() if k != "coverage"
+                    **{k: v for k, v in self._observation_metadata.items() if k != "coverage"},
+                    "refresh_interval_sec": self.prediction_interval * TICK_DURATION_SEC,
                 }
             if not self.predictions:
                 self.forecast_source = None

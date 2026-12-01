@@ -109,6 +109,27 @@ def test_vlm_download_uses_pinned_revision(tmp_path, monkeypatch):
     assert calls == expected
 
 
+def test_vlm_requests_structured_scene_description():
+    def complete(**options):
+        format_ = options["response_format"]
+        assert format_["type"] == "json_object"
+        assert format_["schema"]["required"] == ["summary"]
+        assert format_["schema"]["additionalProperties"] is False
+        return {"choices": [{"message": {"content": '{"summary":" A crowd  queues. "}'}}]}
+
+    assert vlm._describe_image(SimpleNamespace(create_chat_completion=complete), "data:image/jpeg;base64,") == (
+        "A crowd queues."
+    )
+
+
+@pytest.mark.parametrize("content", [None, "A crowd queues.", '{"summary":"  "}', '{"summary":7}',
+                                    '{"summary":"A crowd queues.","risk":"high"}'])
+def test_vlm_rejects_invalid_structured_scene_description(content):
+    model = SimpleNamespace(create_chat_completion=lambda **options: {"choices": [{"message": {"content": content}}]})
+    with pytest.raises(RuntimeError, match="invalid scene description"):
+        vlm._describe_image(model, "data:image/jpeg;base64,")
+
+
 def test_windows_vlm_uses_project_cuda_dlls(tmp_path, monkeypatch):
     libraries = tmp_path / "torch" / "lib"
     libraries.mkdir(parents=True)
