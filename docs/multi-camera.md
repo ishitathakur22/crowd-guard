@@ -18,7 +18,7 @@ Set `CROWDGUARD_VISION_TOKEN` to the same bearer token in the server and publish
 $env:ENABLE_VISION = '1'
 $env:CROWD_VENUE_LAYOUT = 'C:\pilot\venue.json'
 $env:CROWDGUARD_CAMERA_REGISTRY = 'C:\pilot\cameras.json'
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8001
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8001 --no-proxy-headers
 ```
 
 Registry mode enables shadow mode and runs without loading detector weights on the server. Open `/static/index.html` from the server's machine. The Observation panel displays camera status and the combined measured floor coverage. `/api/vision/status` includes each configured camera's calibration revision, age, covered cells it owns, and people counted in those cells.
@@ -40,7 +40,7 @@ Run these commands in separate terminals with the project edge environment and t
 .\.venv\Scripts\python.exe scripts/publish_camera.py --calibration C:\pilot\south.json --source 1 --server http://127.0.0.1:8001
 ```
 
-The publishers run person detection and ByteTrack and send calibrated positions and timestamps. Video decoding and inference stay with each publisher. When deploying on multiple machines, synchronize their clocks and use a protected connection to the server. For your own publisher, use the existing bearer-authenticated `POST /ingest/vision` frame format and send `DELETE /ingest/vision/{session_id}?camera_id={camera_id}` when that stream closes. [Observation request format](edge-pilot.md#calibrate-a-fixed-camera)
+The publishers run person detection and ByteTrack and send calibrated positions and timestamps. Video decoding and inference stay with each publisher. When deploying on multiple machines, synchronize their clocks and use an HTTPS observation endpoint so that credentials and observations are encrypted in transit. The publisher accepts HTTP for loopback destinations on the same machine. For your own publisher, use the existing bearer-authenticated `POST /ingest/vision` frame format and send `DELETE /ingest/vision/{session_id}?camera_id={camera_id}` when that stream closes. [Observation request format](edge-pilot.md#calibrate-a-fixed-camera)
 
 ## Review overlap and recovery
 

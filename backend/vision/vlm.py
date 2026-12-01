@@ -13,22 +13,28 @@ from threading import Thread
 
 import cv2
 
+if __name__ == "__main__":
+    # Import the checkpoint helper without initializing the PyTorch vision package.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-WEIGHTS_DIR = Path(__file__).resolve().parents[2] / "weights"
+from backend.model_checkpoints import WEIGHTS_DIR, verify_checkpoint
+
 VLM_ENABLED_FILE = WEIGHTS_DIR / ".live-vlm"
 VLM_REPO = "ggml-org/SmolVLM2-2.2B-Instruct-GGUF"
-VLM_FILES = (
-    "SmolVLM2-2.2B-Instruct-Q4_K_M.gguf",
-    "mmproj-SmolVLM2-2.2B-Instruct-f16.gguf",
-)
+VLM_REVISION = "dee053fcacd753963eb4997eef2c176ee8bb2bf7"
+VLM_CHECKPOINTS = {
+    "SmolVLM2-2.2B-Instruct-Q4_K_M.gguf": "0cf76814555b8665149075b74ab6b5c1d428ea1d3d01c1918c12012e8d7c9f58",
+    "mmproj-SmolVLM2-2.2B-Instruct-f16.gguf": "db9a3a1648cab1ebc3af4a2b0c8145dd8faebf6f7dd7b16e7dc1842229f14ac4",
+}
 
 
 def download_vlm():
     from huggingface_hub import hf_hub_download
 
-    for filename in VLM_FILES:
+    for filename, checksum in VLM_CHECKPOINTS.items():
         print(f"Preparing {filename}...", flush=True)
-        hf_hub_download(repo_id=VLM_REPO, filename=filename, local_dir=WEIGHTS_DIR)
+        path = hf_hub_download(repo_id=VLM_REPO, filename=filename, revision=VLM_REVISION, local_dir=WEIGHTS_DIR)
+        verify_checkpoint(Path(path), checksum)
 
 
 def _configure_cuda_libraries():
@@ -58,17 +64,21 @@ def _check_cuda_backend():
 
 
 def _load_model(weights_dir, use_gpu):
+    for filename, checksum in VLM_CHECKPOINTS.items():
+        verify_checkpoint(weights_dir / filename, checksum)
+    model_path, projector_path = (weights_dir / name for name in VLM_CHECKPOINTS)
     from llama_cpp import Llama, llama_supports_gpu_offload
     from llama_cpp.llama_chat_format import MTMDChatHandler
 
     if use_gpu and not llama_supports_gpu_offload():
         raise RuntimeError("SmolVLM2 was configured for CUDA but the installed runtime cannot offload")
-    model_path, projector_path = (weights_dir / name for name in VLM_FILES)
     handler = MTMDChatHandler(clip_model_path=str(projector_path), use_gpu=use_gpu, verbose=False)
     model = Llama(
         model_path=str(model_path), chat_handler=handler, n_ctx=4096,
         n_gpu_layers=-1 if use_gpu else 0, n_threads=2, n_threads_batch=2, verbose=False,
     )
+    # Persistent prompt caches can deserialize entries from disk.
+    model.set_cache(None)
     atexit.register(model.close)
     return model
 

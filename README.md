@@ -76,7 +76,7 @@ flowchart LR
 | Layer | Technologies |
 | :--- | :--- |
 | **Backend** | Python 3.12+, FastAPI (`0.165.0`), Uvicorn (`0.54.0`), WebSockets (`17.4`), NumPy (`2.5.5`), Pydantic (`2.14.4`) |
-| **AI & Vision** | PyTorch (`2.11.0`, CUDA 12.8 / CPU / MPS), `torchvision`, `ultralytics` (`8.4.219`, YOLOv8), `opencv-python`, `huggingface-hub`. VLM experiments require a separate `llama-cpp-python` installation. |
+| **AI & Vision** | PyTorch (`2.13.0`, CUDA 12.6 / CPU / MPS), `torchvision`, `ultralytics` (`8.4.219`, YOLOv8), `opencv-python`, `huggingface-hub`. VLM experiments require a separate `llama-cpp-python` installation. |
 | **Vision Tracking** | ByteTrack (via Ultralytics `model.track()` with `lap==0.5.14`) |
 | **Frontend** | Vanilla HTML/CSS/JS with Canvas API |
 | **Testing & Benchmarks** | `pytest`, simulation replay fixtures, venue replay scoring, a per-stage latency profiler, and an ensemble evaluator |
@@ -87,8 +87,8 @@ flowchart LR
 
 ### Prerequisites
 
-- **Python 3.12+**. Render uses 3.12.10.
-- **Edge vision**. Use CPU or an available accelerator. The Windows and Linux CUDA profiles require a driver compatible with CUDA 12.8.
+- **Python 3.12+**. Render uses 3.12.16.
+- **Edge vision**. Use CPU or an available accelerator. The Windows and Linux CUDA profiles require a driver compatible with CUDA 12.6.
 
 ### Installation & Setup
 
@@ -98,7 +98,7 @@ Run one setup profile from the repository root. The edge vision profiles also do
 | --- | --- | --- |
 | Simulation only | `.\setup.bat --simulation-only` | `./setup.sh` |
 | Edge vision (CPU or Apple MPS) | `.\setup.bat --cpu` | `./setup.sh --vision` |
-| Edge vision (CUDA 12.8) | `.\setup.bat --cuda` | `./setup.sh --cuda` on Linux |
+| Edge vision (CUDA 12.6) | `.\setup.bat --cuda` | `./setup.sh --cuda` on Linux |
 
 The simulation profile uses `requirements-deploy.txt`. The edge profile adds `requirements.txt`. See the [deployment and edge pilot runbook](docs/edge-pilot.md) for the smoke test and pilot startup commands.
 
@@ -106,9 +106,11 @@ The simulation profile uses `requirements-deploy.txt`. The edge profile adds `re
 
 The startup scripts serve the backend and dashboard together. Set `ENABLE_VISION=0` for the simulation-only profile. Use the loopback commands in the [runbook](docs/edge-pilot.md) for venue footage.
 
+Setup verifies the published SHA-256 digests of the default YOLO checkpoints before use. Supply custom model checkpoints only from a trusted source. [Ultralytics release assets](https://github.com/ultralytics/assets/releases/expanded_assets/v8.4.0)
+
 | Mode | Command | Host / Port | Notes |
 | :--- | :--- | :--- | :--- |
-| **Windows development** | `.\start.bat` | `0.0.0.0:8001` | Reloads on edits |
+| **Windows development** | `.\start.bat` | `127.0.0.1:8001` | Reloads on edits |
 | **Windows loopback** | `.\start-cpu.bat` | `127.0.0.1:8001` | Opens the dashboard. The installed PyTorch wheel controls accelerator availability. |
 | **macOS / Linux development** | `./start.sh` | `127.0.0.1:8001` | Reloads on edits |
 
@@ -116,7 +118,7 @@ Open the dashboard in your browser at:
 ```text
 http://localhost:8001/static/index.html
 ```
-*(or `http://localhost:8001/` — on Windows, avoid opening `http://0.0.0.0:8001/` printed by Uvicorn when running `start.bat`, as browsers treat `0.0.0.0` as `ERR_ADDRESS_INVALID`.)*
+`http://localhost:8001/` also opens the dashboard.
 
 ### Environment Variables
 
@@ -232,7 +234,7 @@ The `render.yaml` blueprint defines a simulation-only Python web service.
    | **Build Command** | `python -m pip install -r requirements-deploy.txt && python -m pip check` |
    | **Start Command** | `python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT` |
    | **Health Check Path** | `/ready` |
-   | **Environment Variables** | `PYTHON_VERSION=3.12.10`, `ENABLE_VISION=0` |
+   | **Environment Variables** | `PYTHON_VERSION=3.12.16`, `ENABLE_VISION=0` |
 
 4. Click **Apply**. Once deployed, open the assigned `https://<service-name>.onrender.com` URL to view the live simulation.
 

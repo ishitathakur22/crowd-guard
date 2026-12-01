@@ -1,7 +1,9 @@
 import asyncio
 from io import StringIO
+import hashlib
 import os
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -53,6 +55,58 @@ def test_saved_vlm_device_supports_legacy_cpu_marker(tmp_path):
     assert worker(tmp_path).device == "cpu"
     marker.write_text("cuda\n", encoding="ascii")
     assert worker(tmp_path).device == "cuda"
+
+
+@pytest.mark.parametrize("use_gpu", [False, True])
+def test_vlm_load_disables_prompt_cache(tmp_path, monkeypatch, use_gpu):
+    cache_settings = []
+    model = SimpleNamespace(set_cache=cache_settings.append, close=lambda: None)
+    checkpoints = {}
+    for filename in vlm.VLM_CHECKPOINTS:
+        data = filename.encode("ascii")
+        (tmp_path / filename).write_bytes(data)
+        checkpoints[filename] = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(vlm, "VLM_CHECKPOINTS", checkpoints)
+    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(
+        Llama=lambda **kwargs: model, llama_supports_gpu_offload=lambda: True,
+    ))
+    monkeypatch.setitem(sys.modules, "llama_cpp.llama_chat_format", SimpleNamespace(
+        MTMDChatHandler=lambda **kwargs: object(),
+    ))
+    monkeypatch.setattr(vlm, "atexit", SimpleNamespace(register=lambda close: None))
+
+    assert vlm._load_model(tmp_path, use_gpu) is model
+    assert cache_settings == [None]
+
+
+def test_vlm_rejects_modified_checkpoint_before_loading(tmp_path, monkeypatch):
+    filename = next(iter(vlm.VLM_CHECKPOINTS))
+    (tmp_path / filename).write_bytes(b"invalid model")
+    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(
+        Llama=lambda **kwargs: pytest.fail("unverified model reached the native loader"),
+        llama_supports_gpu_offload=lambda: True,
+    ))
+    with pytest.raises(ValueError, match="published SHA-256"):
+        vlm._load_model(tmp_path, use_gpu=False)
+
+
+def test_vlm_download_uses_pinned_revision(tmp_path, monkeypatch):
+    calls = []
+
+    def download(*, repo_id, filename, revision, local_dir):
+        calls.append((repo_id, filename, revision, local_dir))
+        return str(local_dir / filename)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=download))
+    monkeypatch.setattr(vlm, "WEIGHTS_DIR", tmp_path)
+    monkeypatch.setattr(vlm, "verify_checkpoint", lambda path, digest: calls.append((path, digest)))
+
+    vlm.download_vlm()
+
+    expected = []
+    for filename, digest in vlm.VLM_CHECKPOINTS.items():
+        expected.extend([(vlm.VLM_REPO, filename, vlm.VLM_REVISION, tmp_path), (tmp_path / filename, digest)])
+    assert calls == expected
 
 
 def test_windows_vlm_uses_project_cuda_dlls(tmp_path, monkeypatch):

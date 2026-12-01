@@ -1,6 +1,7 @@
 from hashlib import sha256
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,6 +65,23 @@ def test_same_dirty_revision_cannot_verify(local_release):
     assert edge_release.verify_release(saved, saved) == {"status": "mismatch", "differences": [
         {"field": "code.worktree_clean", "reason": "release or restore has local changes"},
     ]}
+
+
+def test_fingerprint_checks_the_open_file_before_reading(tmp_path, monkeypatch):
+    path = tmp_path / "artifact.bin"
+    path.write_bytes(b"fixture")
+    listed = path.stat()
+    actual = SimpleNamespace(**{field: getattr(listed, field) for field in (
+        "st_dev", "st_mode", "st_size", "st_mtime_ns",
+    )}, st_ino=listed.st_ino + 1)
+    monkeypatch.setattr(edge_release, "fstat", lambda _: actual)
+
+    def unexpected_read(*args):
+        pytest.fail("Started hashing a file whose identity changed")
+
+    monkeypatch.setattr(edge_release, "file_digest", unexpected_read)
+    with pytest.raises(ValueError, match="file changed before hashing"):
+        edge_release.fingerprint(path)
 
 
 @pytest.mark.parametrize("specs,message", [

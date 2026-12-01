@@ -35,13 +35,13 @@ if [ "$mode" = "--simulation-only" ]; then
 else
     if [ "$platform" = "Linux" ]; then
         if [ "$mode" = "--cuda" ]; then
-            torch_profile=cu128
+            torch_profile=cu126
         else
             torch_profile=cpu
         fi
         "$venv_python" -m pip install \
             --index-url "https://download.pytorch.org/whl/$torch_profile" \
-            "torch==2.11.0+$torch_profile" "torchvision==0.26.0+$torch_profile"
+            "torch==2.13.0+$torch_profile" "torchvision==0.28.0+$torch_profile"
     fi
     "$venv_python" -m pip install -r requirements.txt
     "$venv_python" download_models.py

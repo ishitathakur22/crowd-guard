@@ -4,6 +4,7 @@ import argparse
 from hashlib import file_digest
 from importlib import metadata
 import json
+from os import fstat
 from pathlib import Path, PureWindowsPath
 import platform
 import re
@@ -60,16 +61,23 @@ def runtime_versions():
     }
 
 
+def _file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+
+
 def fingerprint(path):
-    before = path.stat()
-    if not S_ISREG(before.st_mode):
+    listed = path.stat()
+    if not S_ISREG(listed.st_mode):
         raise ValueError("expected a regular file")
     with path.open("rb") as stream:
+        before = fstat(stream.fileno())
+        if _file_identity(before) != _file_identity(listed):
+            raise ValueError("file changed before hashing")
         digest = file_digest(stream, "sha256").hexdigest()
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
-        raise ValueError("file changed while hashing")
-    return {"size_bytes": after.st_size, "sha256": digest}
+        after = fstat(stream.fileno())
+        if _file_identity(before) != _file_identity(after) or _file_identity(after) != _file_identity(path.stat()):
+            raise ValueError("file changed while hashing")
+    return {"size_bytes": before.st_size, "sha256": digest}
 
 
 def collect_files(root, specs, *, allow_missing):

@@ -1,64 +1,58 @@
-"""
-Model Downloader — Downloads the AI model weights used by the vision pipeline.
-
-Models:
-  1. YOLOv8 Nano   — pedestrian detection, tracked with ByteTrack
-  2. YOLOv8 Small  — vehicle detection
-  3. SmolVLM2 2.2B — Vision Language Model (optional; needs llama-cpp-python)
-
-Depth estimation (MiDaS) is no longer downloaded: it was removed because its
-torch.hub definition requires a nested repo that prompts for trust on first load,
-which cannot complete in a non-interactive service, and nothing consumed the
-result. See `backend/vision/pipeline.py` for the note.
-
-It is left to ultralytics to fetch the YOLO checkpoints it knows about. Pass
-`--with-vlm` to also pull the (large) VLM weights.
-"""
+"""Download CrowdGuard's verified YOLO weights and optional SmolVLM2 weights."""
 
 import argparse
-import os
+from os import link, name as platform_name
+from pathlib import Path
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile
+from urllib.request import urlopen
 
-from ultralytics import YOLO
+from backend.model_checkpoints import DEFAULT_YOLO_SHA256, WEIGHTS_DIR, YOLO_RELEASE_URL, verify_checkpoint
 
-WEIGHTS_DIR = "weights"
 
-#: The two detectors the pipeline actually instantiates. Keep in step with
-#: `VisionPipeline.__init__` — a checkpoint listed here but not there is dead weight,
-#: and one used there but missing here will not be downloaded.
-YOLO_CHECKPOINTS = [
-    ("yolov8n.pt", "YOLOv8 Nano (pedestrians, ByteTrack)"),
-    ("yolov8s.pt", "YOLOv8 Small (vehicles)"),
-]
+def download_checkpoint(path, expected_sha256):
+    if path.exists():
+        verify_checkpoint(path, expected_sha256)
+        return
 
-def download_yolo():
-    for i, (filename, label) in enumerate(YOLO_CHECKPOINTS, start=1):
-        print(f"{i}. {label} -> {filename}")
-        YOLO(os.path.join(WEIGHTS_DIR, filename))
-        print("   done\n")
+    staged = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
+            staged = Path(stream.name)
+            with urlopen(f"{YOLO_RELEASE_URL}/{path.name}", timeout=30) as response:
+                copyfileobj(response, stream)
+        verify_checkpoint(staged, expected_sha256)
+        try:
+            if platform_name == "nt":
+                staged.rename(path)
+            else:
+                link(staged, path)
+        except FileExistsError:
+            verify_checkpoint(path, expected_sha256)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Download model weights.")
-    ap.add_argument(
-        "--with-vlm",
-        action="store_true",
-        help="also download the ~1.9 GB SmolVLM2 weights (only useful with llama-cpp-python)",
-    )
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--with-vlm", action="store_true", help="also download the optional scene model weights")
+    args = parser.parse_args()
 
-    os.makedirs(WEIGHTS_DIR, exist_ok=True)
-    print(f"--- Downloading model weights to '{WEIGHTS_DIR}/' ---\n")
+    try:
+        WEIGHTS_DIR.mkdir(exist_ok=True)
+        for filename, checksum in DEFAULT_YOLO_SHA256.items():
+            print(f"Preparing {filename}...", flush=True)
+            download_checkpoint(WEIGHTS_DIR / filename, checksum)
 
-    download_yolo()
+        if args.with_vlm:
+            from backend.vision.vlm import download_vlm
 
-    if args.with_vlm:
-        from backend.vision.vlm import download_vlm
+            download_vlm()
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"Model preparation failed. {exc}\n")
 
-        print(f"{len(YOLO_CHECKPOINTS) + 1}. SmolVLM2 2.2B Q4_K_M (vision language model)")
-        download_vlm()
-        print()
-
-    print("--- Done ---")
+    print("Model preparation complete.")
 
 
 if __name__ == "__main__":

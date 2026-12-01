@@ -72,7 +72,7 @@ const connectionText = document.getElementById('connection-text');
 const observationDetails = document.getElementById('observation-details');
 const observationCameras = document.getElementById('observation-cameras');
 
-const sourceLabels = {
+const sourceLabels = Object.assign(Object.create(null), {
     camera: 'Camera',
     replay: 'Replay',
     http: 'External observations',
@@ -80,7 +80,7 @@ const sourceLabels = {
     mixed: 'Mixed',
     simulated: 'Simulated',
     simulation: 'Simulated',
-};
+});
 
 function updateObservationClock(observation) {
     if (observation?.status !== 'fresh' || !Number.isFinite(observation.age_sec)) {
@@ -788,11 +788,12 @@ function updateDensityTable(zones) {
 
     tbody.innerHTML = sorted.map(z => {
         const trendIcon = z.trend === 'rising' ? '▲' : z.trend === 'falling' ? '▼' : '—';
-        const trendClass = z.trend;
+        const trendClass = escapeHtml(z.trend);
+        const los = escapeHtml(z.los_level);
         return `<tr>
-            <td>(${z.cell_x},${z.cell_y})</td>
-            <td>${z.density.toFixed(1)}</td>
-            <td><span class="los-badge ${z.los_level}">${z.los_level}</span></td>
+            <td>(${Number(z.cell_x)},${Number(z.cell_y)})</td>
+            <td>${Number(z.density).toFixed(1)}</td>
+            <td><span class="los-badge ${los}">${los}</span></td>
             <td><span class="trend-indicator ${trendClass}">${trendIcon}</span></td>
             <td>${sourceLabels[z.source] || 'Simulated'}</td>
         </tr>`;
@@ -809,7 +810,7 @@ function updateGateList(gates, disabledControls) {
         const dotClass = status.includes('THROTTL') || status.includes('RESTRICT')
             ? 'throttled'
             : g.action === 'CLOSE' ? 'closed' : 'open';
-        const q = g.queue_length ?? 0;
+        const q = Number(g.queue_length ?? 0);
         const wait = g.wait_time_sec ?? 0;
         const waitLabel = q === 0 ? '' : (g.action === 'CLOSE' ? 'closed' : formatWait(wait));
         return `<div class="gate-item">
@@ -818,7 +819,7 @@ function updateGateList(gates, disabledControls) {
                 <span>${escapeHtml(g.gate_id)}</span>
             </div>
             <span class="gate-queue ${q > 0 ? 'has-queue' : ''}" title="People waiting outside / estimated wait">${q} q${waitLabel ? ' · ' + waitLabel : ''}</span>
-            <span class="gate-rate">${(g.target_rate_per_sec ?? 0).toFixed(1)}/s</span>
+            <span class="gate-rate">${Number(g.target_rate_per_sec ?? 0).toFixed(1)}/s</span>
             <div class="gate-controls" data-gate="${escapeHtml(g.gate_id)}">
                 <button class="gate-btn open-btn" data-gate-action="OPEN_FULL" title="Simulate opening gate" ${disabled}>●</button>
                 <button class="gate-btn throttle-btn" data-gate-action="THROTTLE_FLOW" title="Simulate throttling gate" ${disabled}>◐</button>
@@ -916,7 +917,7 @@ function updateSignageList(signs) {
     container.innerHTML = signs.map(s => {
         return `<div class="sign-item ${s.active ? 'active' : ''}">
             <span class="sign-direction">${arrowMap[s.direction] || '◆'}</span>
-            <span class="sign-message">${s.message || 'Normal flow'}</span>
+            <span class="sign-message">${escapeHtml(s.message || 'Normal flow')}</span>
         </div>`;
     }).join('');
 }
@@ -937,7 +938,7 @@ function updateRerouteList(routes, count) {
         const start = path && path[0] ? `(${Math.round(path[0].x)},${Math.round(path[0].y)})` : '?';
         const end = path && path[len - 1] ? `(${Math.round(path[len - 1].x)},${Math.round(path[len - 1].y)})` : '?';
         return `<div style="font-size: 0.72rem; padding: 5px 8px; background: var(--bg-card); border-radius: 4px; margin-bottom: 4px; display: flex; justify-content: space-between;">
-            <span style="color: var(--severity-warning);">Agent #${id}</span>
+            <span style="color: var(--severity-warning);">Agent #${escapeHtml(id)}</span>
             <span style="color: var(--text-tertiary);">${start} → ${end}</span>
         </div>`;
     }).join('');
@@ -1127,7 +1128,7 @@ function renderApStatus(ap) {
         pendingEl.innerHTML = items.map(p =>
             `<div class="ap-pending-item">🤖 ${escapeHtml(gateLabel(p.origin))} → ` +
             `${escapeHtml(gateLabel(p.target))} ` +
-            `${p.pct}% (${escapeHtml(p.zone)}) in ${p.seconds_left ?? 0}s unless you act</div>`).join('');
+            `${Number(p.pct)}% (${escapeHtml(p.zone)}) in ${Number(p.seconds_left ?? 0)}s unless you act</div>`).join('');
     }
 
     if (unseen) {
@@ -1369,12 +1370,12 @@ btnVisionStop.addEventListener('click', () =>
 // ═══════════════════════════════════════════════════════════════════
 
 let selectedVideoPaths = [];
+const videoFileList = document.getElementById('video-file-list');
 
 function updateFileListUI() {
-    const listEl = document.getElementById('video-file-list');
-    if (!listEl) return;
+    if (!videoFileList) return;
     if (selectedVideoPaths.length === 0) {
-        listEl.innerHTML = '<span style="color:var(--text-dim);">No files selected</span>';
+        videoFileList.innerHTML = '<span style="color:var(--text-dim);">No files selected</span>';
         return;
     }
     let html = '';
@@ -1384,22 +1385,24 @@ function updateFileListUI() {
         const icon = isFolder ? '📂' : '🎬';
         html += `<div style="display:flex;justify-content:space-between;align-items:center;padding:2px 0;border-bottom:1px solid rgba(255,255,255,0.04);">`;
         html += `<span style="color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px;" title="${escapeHtml(p)}">${icon} ${escapeHtml(name)}</span>`;
-        html += `<span style="color:var(--text-dim);cursor:pointer;padding:0 4px;" onclick="removeVideoPath(${i})">✕</span>`;
+        html += `<button type="button" data-remove-video="${i}" aria-label="Remove video path" style="color:var(--text-dim);background:none;border:0;cursor:pointer;padding:0 4px;">✕</button>`;
         html += `</div>`;
     });
-    listEl.innerHTML = html;
+    videoFileList.innerHTML = html;
 }
 
-window.removeVideoPath = function (index) {
-    selectedVideoPaths.splice(index, 1);
+videoFileList?.addEventListener('click', event => {
+    const button = event.target.closest('button[data-remove-video]');
+    if (!button) return;
+    selectedVideoPaths.splice(Number(button.dataset.removeVideo), 1);
     updateFileListUI();
-};
+});
 
 const btnPickFiles = document.getElementById('btn-pick-files');
 if (btnPickFiles) {
     btnPickFiles.addEventListener('click', () => {
         btnPickFiles.textContent = '⏳ Opening...';
-        fetch('/api/vision/pick-files')
+        fetch('/api/vision/pick-files', { method: 'POST' })
             .then(r => r.json())
             .then(data => {
                 if (data.paths && data.paths.length > 0) {
@@ -1421,7 +1424,7 @@ const btnPickFolder = document.getElementById('btn-pick-folder');
 if (btnPickFolder) {
     btnPickFolder.addEventListener('click', () => {
         btnPickFolder.textContent = '⏳ Opening...';
-        fetch('/api/vision/pick-folder')
+        fetch('/api/vision/pick-folder', { method: 'POST' })
             .then(r => r.json())
             .then(data => {
                 if (data.path) {
@@ -1515,10 +1518,10 @@ function updateVisionDashboard(data) {
         let html = '';
         for (const [task, count] of Object.entries(data.detections)) {
             const colorMap = { crowd: '#3b82f6', traffic: '#f59e0b', anomaly: '#ef4444', flow: '#8b5cf6' };
-            const color = colorMap[task] || '#64748b';
+            const color = Object.hasOwn(colorMap, task) ? colorMap[task] : '#64748b';
             html += `<div class="vision-det-row">`;
-            html += `<span class="vision-det-label" style="color:${color}">● ${task}</span>`;
-            html += `<span class="vision-det-count">${count}</span></div>`;
+            html += `<span class="vision-det-label" style="color:${color}">● ${escapeHtml(task)}</span>`;
+            html += `<span class="vision-det-count">${Number(count)}</span></div>`;
         }
         detEl.innerHTML = html || '<div style="color:var(--text-dim);font-size:0.72rem;">No detections</div>';
     }
@@ -1543,8 +1546,8 @@ function updateVisionDashboard(data) {
             for (const [name, info] of Object.entries(mm.models)) {
                 const icon = info.loaded ? '●' : '○';
                 const color = info.loaded ? '#22c55e' : '#64748b';
-                const title = info.loaded ? `VRAM: ${info.vram_mb}MB | Latency: ${info.last_inference_ms}ms` : 'Not loaded';
-                html += `<span title="${title}" style="color:${color};margin-right:8px;font-size:0.7rem;cursor:help;">${icon} ${name}</span>`;
+                const title = info.loaded ? `VRAM: ${Number(info.vram_mb)}MB | Latency: ${Number(info.last_inference_ms)}ms` : 'Not loaded';
+                html += `<span title="${title}" style="color:${color};margin-right:8px;font-size:0.7rem;cursor:help;">${icon} ${escapeHtml(name)}</span>`;
             }
             modelEl.innerHTML = html;
         }

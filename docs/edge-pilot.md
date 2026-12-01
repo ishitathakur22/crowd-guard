@@ -2,7 +2,7 @@
 
 ## Simulation-only release check
 
-Use Python 3.12.10 to reproduce the Render runtime. From the repository root, create a fresh virtual environment and run the dependency and server checks.
+Use Python 3.12.16 to reproduce the Render runtime. Verify the selected interpreter's version, then create a fresh virtual environment from the repository root. [Python security release](https://www.python.org/downloads/release/python-31216/)
 
 **Windows PowerShell**
 
@@ -33,7 +33,7 @@ For concurrent fixed cameras, configure a registry and run one calibrated publis
 Before starting a registry pilot, check the configured cameras against the agreed calibration error limit and review coverage at the gates where staff will count crossings. [Pilot setup check](pilot-setup-check.md)
 
 1. Confirm the venue’s permission to process footage and record who can view clips, calibration files, observations, and logs. Set retention and deletion periods for each. Keep actual venue data in approved edge storage outside the checkout. Use a synthetic source to test startup and ingest until this is in place. [Pilot data retention](pilot-data-retention.md)
-2. Provision the edge profile from the repository root. On Windows run `setup.bat --cuda` or `setup.bat --cpu`. On macOS or Linux run `./setup.sh --vision`, or use `./setup.sh --cuda` on Linux for the CUDA 12.8 profile. Keep a record of the device, resolved dependencies and detector checkpoint hashes. The default edge setup installs the two detectors. VLM experiments require separate provisioning.
+2. Provision the edge profile from the repository root. On Windows run `setup.bat --cuda` or `setup.bat --cpu`. On macOS or Linux run `./setup.sh --vision`, or use `./setup.sh --cuda` on Linux for the CUDA 12.6 profile. Keep a record of the device, resolved dependencies and detector checkpoint hashes. The default edge setup installs the two detectors. VLM experiments require separate provisioning.
 3. Configure the measured floor plan and gate rates with `CROWD_VENUE_LAYOUT` and `CROWD_GATE_ARRIVALS`. Set `CROWDGUARD_CALIBRATION_PATH` to a JSON file in approved local storage. Use the calibration steps below before starting observation. [Measured gate arrivals](pilot-gate-arrivals.md)
 4. Set `CROWDGUARD_PILOT=1`, `ENABLE_VISION=1`, and `YOLO_AUTOINSTALL=False`. Bind to `127.0.0.1` and use the dashboard on the same machine. If a separate capture service submits observations, provision `CROWDGUARD_VISION_TOKEN` via the approved secret store. The token is for posting observations and ending their sessions.
 
@@ -44,7 +44,7 @@ $env:CROWDGUARD_PILOT = '1'
 $env:CROWDGUARD_CALIBRATION_PATH = '<approved-directory>\calibration.json'
 $env:ENABLE_VISION = '1'
 $env:YOLO_AUTOINSTALL = 'False'
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8001
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8001 --no-proxy-headers
 ```
 
 **macOS or Linux**
@@ -52,7 +52,7 @@ $env:YOLO_AUTOINSTALL = 'False'
 ```bash
 CROWDGUARD_PILOT=1 ENABLE_VISION=1 YOLO_AUTOINSTALL=False \
   CROWDGUARD_CALIBRATION_PATH=/path/to/approved-directory/calibration.json \
-  ./.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001
+  ./.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001 --no-proxy-headers
 ```
 
 Open the local dashboard and record the camera ID, source, resolution, calibration revision, venue layout, model versions and measured coverage used during the trial. Check camera-backed operations in shadow mode. Record proposed gate actions alongside staff observations for later review.
@@ -62,6 +62,10 @@ If startup reports a missing or incompatible `lap` installation, provision the p
 After Windows edge setup verifies its dependencies, it asks whether to install live scene descriptions. Press **Y** to install the SmolVLM2 runtime in `.venv`, download about 2 GB of weights, and verify image inference before enabling the feature. The default `--cuda` profile installs the CUDA 12.4 SmolVLM2 runtime. Choose `--cpu` to install its CPU runtime. Press **N** to finish standard setup without changing the VLM installation. Simulation-only setup skips the prompt.
 
 The CUDA worker uses the runtime DLLs supplied by the project's CUDA PyTorch wheel. The machine needs a compatible NVIDIA driver and the Windows Visual C++ runtime. Setup checks the CUDA backend before downloading the SmolVLM2 weights.
+
+Setup checks the SmolVLM2 model and projector against published SHA-256 hashes. The worker verifies them again at model initialization. If a local asset fails verification, move it out of the weights directory and run setup again. [SmolVLM2 release](https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/commit/dee053fcacd753963eb4997eef2c176ee8bb2bf7)
+
+The optional SmolVLM2 runtime depends on DiskCache. CrowdGuard disables the model's prompt cache, which avoids reading serialized entries from disk. [DiskCache advisory](https://github.com/advisories/GHSA-w8v5-vhqr-4h9v)
 
 SmolVLM2 periodically describes a frame from the live camera on the installed device. The dashboard displays each description with its capture time. The CUDA VLM runs in a separate local process from PyTorch. YOLO uses the first visible CUDA device when available and falls back to CPU when PyTorch cannot see CUDA. ByteTrack associates tracks on CPU. Set `CROWD_VISION_DEVICE` to `cpu` or a CUDA ordinal to override YOLO placement. If setup reports a VLM failure, rerun setup and choose **Y** to retry. To disable a previously enabled installation, remove `weights/.live-vlm` and restart the server.
 

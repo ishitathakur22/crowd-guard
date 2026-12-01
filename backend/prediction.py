@@ -373,9 +373,10 @@ class PredictionEngine:
         src = np.flatnonzero(moving)
         tgt = flat_downhill[src]
         amt = mass[src]
-        out_total = np.bincount(src, weights=amt, minlength=n_cells)
         in_total = np.bincount(tgt, weights=amt, minlength=n_cells)
-        accept = headroom + out_total
+        # Each source appears once, while multiple sources can share a target.
+        accept = headroom.astype(np.result_type(headroom.dtype, np.float64))
+        accept[src] += amt
         with np.errstate(divide="ignore", invalid="ignore"):
             scale = np.where(
                 in_total > 0,
@@ -385,11 +386,10 @@ class PredictionEngine:
         amt = amt * scale[tgt]
         carry[src] = np.where(scale[tgt] < 1.0, 1.0, carry[src])
 
-        return (
-            mass
-            - np.bincount(src, weights=amt, minlength=n_cells)
-            + np.bincount(tgt, weights=amt, minlength=n_cells)
-        ), carry
+        remaining = mass.astype(np.result_type(mass.dtype, np.float64))
+        remaining[src] -= amt
+        remaining += np.bincount(tgt, weights=amt, minlength=n_cells)
+        return remaining, carry
 
     def _cell_speed(self, rho_blurred):
         """Weidmann walking speed (m/s) for a density field."""
@@ -955,7 +955,15 @@ def _blur3(field: np.ndarray) -> np.ndarray:
     differentiating it. Without this the gradient steps between whole-person
     counts and agents jitter instead of flowing.
     """
-    padded = np.pad(field, 1, mode="edge")
+    height, width = field.shape
+    if not field.size:
+        raise ValueError("Cannot blur an empty density field")
+    padded = np.empty((height + 2, width + 2), dtype=field.dtype)
+    padded[1:-1, 1:-1] = field
+    padded[0, 1:-1] = field[0]
+    padded[-1, 1:-1] = field[-1]
+    padded[:, 0] = padded[:, 1]
+    padded[:, -1] = padded[:, -2]
     horizontal = padded[:, :-2] + padded[:, 1:-1] + padded[:, 2:]
     return (horizontal[:-2] + horizontal[1:-1] + horizontal[2:]) / 9.0
 

@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from dataclasses import asdict
+from ipaddress import ip_address
 import json
 import logging
 import os
@@ -36,11 +37,13 @@ def ingest_url(server):
     try:
         parsed = urlsplit(server)
         if (parsed.scheme in {"http", "https"} and parsed.hostname and parsed.port != 0
-                and not parsed.username and parsed.password is None and not parsed.query and not parsed.fragment):
-            return server.rstrip("/") + "/ingest/vision"
+                and parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment
+                and server.isascii() and server.isprintable() and not any(char.isspace() for char in server)):
+            if parsed.scheme == "https" or parsed.hostname == "localhost" or ip_address(parsed.hostname).is_loopback:
+                return server.rstrip("/") + "/ingest/vision"
     except ValueError:
         pass
-    raise ValueError("Provide an HTTP or HTTPS server URL without credentials, a query, or a fragment")
+    raise ValueError("Provide an HTTPS server URL or a loopback HTTP URL without credentials, a query, or a fragment")
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -162,7 +165,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calibration", type=Path, required=True)
     parser.add_argument("--source", type=camera_source, required=True)
-    parser.add_argument("--server", required=True, help="base URL of the observation server")
+    parser.add_argument("--server", required=True, help="HTTPS or loopback HTTP base URL of the observation server")
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     args = parser.parse_args()
 

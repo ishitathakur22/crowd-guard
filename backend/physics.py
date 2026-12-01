@@ -248,14 +248,14 @@ class SocialForceModel:
                 overlap = r_ij - d
                 touch = overlap > 0
                 if touch.any():
-                    t_ij = np.stack((-n_ij[:, 1], n_ij[:, 0]), axis=1)
-                    dv = vel[aj] - vel[ai]
-                    dv_t = np.einsum("ij,ij->i", dv, t_ij)
-                    comp = np.zeros_like(overlap)
-                    fric = np.zeros_like(overlap)
-                    comp[touch] = self.k * overlap[touch]
-                    fric[touch] = self.kappa * overlap[touch] * dv_t[touch]
-                    f_rep += comp[:, None] * n_ij + fric[:, None] * t_ij
+                    normals = n_ij[touch]
+                    tangent = np.stack((-normals[:, 1], normals[:, 0]), axis=1)
+                    dv = vel[aj[touch]] - vel[ai[touch]]
+                    dv_t = np.einsum("ij,ij->i", dv, tangent)
+                    depth = overlap[touch]
+                    compression = self.k * depth
+                    friction = self.kappa * depth * dv_t
+                    f_rep[touch] += compression[:, None] * normals + friction[:, None] * tangent
 
                 # Cap per-pair force so a deep overlap cannot explode
                 mag = np.linalg.norm(f_rep, axis=1)

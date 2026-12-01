@@ -37,6 +37,22 @@ tick.
 Run the recorder in the background and never alongside `bench.py`, or the latency
 numbers will include contention.
 
+## Forecast and physics timing
+
+Compared with `7a5f91f` on the same Windows machine using synthetic crowds,
+seed `462`, and `OPENBLAS_NUM_THREADS=1`. Trials alternated which version ran
+first. Values are median milliseconds.
+
+| Agents | Physics substep before → after | 15-minute demo forecast before → after |
+| ---: | ---: | ---: |
+| 200 | 2.21 → 1.94 | 143.94 → 116.45 |
+| 500 | 11.24 → 9.78 | 143.47 → 114.88 |
+
+Force vectors, integrated positions, forecast grids, snapshots, and warnings
+matched exactly across the paired runs. Whole-tick timing was similar. The
+benchmark measures simulation on synthetic inputs. Real-camera measurements
+remain a separate pilot task.
+
 ---
 
 ## Corrected replay baseline

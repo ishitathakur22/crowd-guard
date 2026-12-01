@@ -16,10 +16,13 @@ Run with pytest, or directly: `python tests/test_forecast.py`
 import pathlib
 import sys
 
+import numpy as np
+
 _ROOT = str(pathlib.Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+from backend.prediction import PredictionEngine, _blur3  # noqa: E402
 from backend.simulation import SimulationEngine  # noqa: E402
 
 HORIZON_MIN = 3.0
@@ -66,6 +69,29 @@ def _run(engine, with_arrivals, model="continuum"):
 def test_continuum_is_the_default_model():
     engine = _engine()
     assert engine.prediction_engine.spatial_model == "continuum"
+
+
+def test_forecast_blur_matches_edge_padding_on_rectangular_and_single_axis_fields():
+    values = np.arange(24, dtype=np.float64).reshape(4, 6) / 7.0
+    for field in (values[:, ::2], values[:1, :], values[:, :1], values[:1, :1]):
+        padded = np.pad(field, 1, mode="edge")
+        horizontal = padded[:, :-2] + padded[:, 1:-1] + padded[:, 2:]
+        expected = (horizontal[:-2] + horizontal[1:-1] + horizontal[2:]) / 9.0
+        np.testing.assert_array_equal(_blur3(field), expected)
+
+
+def test_advection_preserves_mass_when_sources_share_a_limited_target():
+    engine = PredictionEngine(3, 1)
+    mass = np.array([1.0, 0.5, 0.0], dtype=np.float32)
+    downstream = np.array([2, 2, -1])
+    headroom = np.array([0.0, 0.0, 0.75], dtype=np.float32)
+
+    moved, remaining_progress = engine._advect(mass, np.zeros(3), downstream, np.ones(3), 3, headroom)
+
+    np.testing.assert_array_equal(moved, np.array([0.5, 0.25, 0.75]))
+    np.testing.assert_array_equal(remaining_progress, np.array([1, 1, 0]))
+    assert moved.dtype == np.float64
+    np.testing.assert_array_equal(mass, np.array([1.0, 0.5, 0.0]))
 
 
 def test_no_arrivals_means_population_never_grows():

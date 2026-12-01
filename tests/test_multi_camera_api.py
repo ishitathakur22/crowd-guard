@@ -36,7 +36,7 @@ def test_external_cameras_share_coverage_and_disconnect_independently(tmp_path, 
     monkeypatch.setattr(main, "vision_task", None)
     monkeypatch.setattr(main, "ENABLE_VISION", True)
     monkeypatch.setattr(main, "VISION_TOKEN", "synthetic-test-token")
-    local = TestClient(main.app, client=("127.0.0.1", 5000))
+    local = TestClient(main.app, base_url="http://localhost", client=("127.0.0.1", 5000))
     publisher = TestClient(main.app, client=("192.0.2.20", 5000))
     headers = {"Authorization": "Bearer synthetic-test-token"}
 

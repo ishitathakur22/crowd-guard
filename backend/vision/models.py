@@ -7,7 +7,9 @@ import numpy as np
 import torch
 import logging
 from importlib import import_module
+from pathlib import Path
 
+from ..model_checkpoints import DEFAULT_YOLO_SHA256, WEIGHTS_DIR, verify_checkpoint
 from .model_manager import model_manager, resolve_device
 
 logger = logging.getLogger("VisionModels")
@@ -59,6 +61,15 @@ class YOLOWorker(BaseVisionModel):
 
     def load(self):
         self.load_error = None
+        path = Path(self.model_path)
+        expected_sha256 = DEFAULT_YOLO_SHA256.get(path.name.lower())
+        if expected_sha256 is not None and path.parent.resolve() == WEIGHTS_DIR.resolve():
+            try:
+                verify_checkpoint(path, expected_sha256)
+            except (OSError, ValueError) as exc:
+                self.load_error = f"Could not verify the default model checkpoint {path.name}"
+                logger.warning("%s: %s", self.load_error, exc)
+                return False
         if self.track:
             try:
                 import_module("lap")

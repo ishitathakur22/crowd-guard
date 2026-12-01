@@ -21,9 +21,9 @@ if "%MODE%"=="--simulation-only" (
     "%VENV_PY%" -m pip install -r requirements-deploy.txt || exit /b 1
 ) else (
     if "%MODE%"=="--cuda" (
-        "%VENV_PY%" -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0+cu128 torchvision==0.26.0+cu128 || exit /b 1
+        "%VENV_PY%" -m pip install --index-url https://download.pytorch.org/whl/cu126 torch==2.13.0+cu126 torchvision==0.28.0+cu126 || exit /b 1
     ) else (
-        "%VENV_PY%" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu torchvision==0.26.0+cpu || exit /b 1
+        "%VENV_PY%" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.13.0+cpu torchvision==0.28.0+cpu || exit /b 1
     )
     "%VENV_PY%" -m pip install -r requirements.txt || exit /b 1
     "%VENV_PY%" download_models.py || exit /b 1

@@ -65,7 +65,7 @@ def test_http_observation_changes_engine_and_disconnect_clears_it(camera, monkey
     monkeypatch.setattr(main, "VISION_TOKEN", "local-fixture")
     monkeypatch.setattr(main, "sim_engine", engine)
     remote = TestClient(main.app, client=("192.0.2.1", 5000))
-    local = TestClient(main.app, client=("127.0.0.1", 5000))
+    local = TestClient(main.app, base_url="http://localhost", client=("127.0.0.1", 5000))
     token = {"Authorization": "Bearer local-fixture"}
     payload = {
         "camera_id": "west", "session_id": "test", "sequence": 1, "timestamp": time.time(),
@@ -205,7 +205,7 @@ def test_capture_health_bounds_latency_and_refreshes_in_status_and_stream(camera
     monkeypatch.setattr(main, "vision_pipeline", camera)
     monkeypatch.setattr(main, "ENABLE_VISION", True)
     monkeypatch.setattr(main, "latest_vision_update", {"stream_status": "disconnected"})
-    client = TestClient(main.app, client=("127.0.0.1", 5000))
+    client = TestClient(main.app, base_url="http://localhost", client=("127.0.0.1", 5000))
     health = client.get("/api/vision/status").json()["capture_health"]
     assert health["latency_sample_count"] == 120
     assert health["capture_to_observation_p95_ms"] == 123
@@ -275,7 +275,7 @@ def test_missing_tracker_reports_preflight_error_without_opening_camera(camera, 
 
     monkeypatch.setattr(models, "import_module", missing_lap)
     monkeypatch.setattr(pipeline, "open_capture", unexpected_capture)
-    local = TestClient(main.app, client=("127.0.0.1", 5000))
+    local = TestClient(main.app, base_url="http://localhost", client=("127.0.0.1", 5000))
     result = local.post("/api/vision/start").json()
     assert result["status"] == "error"
     assert result["detail"] == "ByteTrack requires a compatible lap installation"

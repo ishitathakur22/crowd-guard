@@ -21,6 +21,12 @@ env/
 ENV/
 .env
 .env.*
+/secrets/
+*.key
+*.p12
+*.pfx
+*-key.pem
+*_key.pem
 
 # --- Build & Packaging --------------------------------------------------------
 build/

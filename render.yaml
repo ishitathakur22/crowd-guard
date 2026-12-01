@@ -10,4 +10,4 @@ services:
       - key: ENABLE_VISION
         value: "0"
       - key: PYTHON_VERSION
-        value: "3.12.10"
+        value: "3.12.16"

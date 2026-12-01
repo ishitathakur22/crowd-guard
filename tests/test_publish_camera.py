@@ -74,6 +74,21 @@ def test_missing_post_reply_preserves_session_for_cleanup_without_leaking_token(
     assert publisher.active_session is None
 
 
+@pytest.mark.parametrize("server", ["https://camera-server.example", "http://localhost:8001",
+                                     "http://127.0.0.1:8001", "http://[::1]:8001"])
+def test_publisher_accepts_tls_and_same_machine_targets(server):
+    assert publish_camera.ingest_url(server) == f"{server}/ingest/vision"
+
+
+def test_publisher_rejects_cleartext_remote_targets_before_creating_transport(monkeypatch):
+    def unexpected_transport(*args):
+        pytest.fail("Created transport for a non-loopback HTTP server")
+
+    monkeypatch.setattr(publish_camera, "build_opener", unexpected_transport)
+    with pytest.raises(ValueError, match="HTTPS server URL or a loopback HTTP URL"):
+        publish_camera.ObservationPublisher("http://camera-server.example", "fixture-token", CALIBRATION)
+
+
 def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch):
     from backend.vision import pipeline
 
