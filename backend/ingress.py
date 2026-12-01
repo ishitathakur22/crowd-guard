@@ -31,6 +31,33 @@ _PROFILE_PATH = os.path.join(os.path.dirname(__file__), "data", "arrival_profile
 _FALLBACK_CURVE = [1.0 / 24.0] * 24
 
 
+def parse_gate_count_windows(data, gate_ids):
+    """Validate independently counted inward crossings for named venue gates."""
+    if not isinstance(data, list):
+        raise ValueError("gate counts must be a JSON list of manually counted windows")
+    known = set(gate_ids)
+    rows = []
+    seen = set()
+    for row in data:
+        if not isinstance(row, dict) or not {"gate_id", "start_sec", "end_sec", "count"} <= row.keys():
+            raise ValueError("each gate count requires gate_id, start_sec, end_sec and count")
+        gate_id, start, end, count = (row[key] for key in ("gate_id", "start_sec", "end_sec", "count"))
+        if not isinstance(gate_id, str) or gate_id not in known:
+            raise ValueError(f"gate count references an unknown gate: {gate_id!r}")
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+                or not 0 <= start < end < float("inf") or type(count) is not int or count < 0):
+            raise ValueError("gate counts need ordered finite nonnegative times and a nonnegative integer count")
+        start, end = float(start), float(end)
+        if start >= end:
+            raise ValueError("gate times must define a representable window in seconds")
+        window = gate_id, start, end
+        if window in seen:
+            raise ValueError(f"duplicate gate count window for {gate_id}")
+        seen.add(window)
+        rows.append({"gate_id": gate_id, "count": count, "start_sec": start, "end_sec": end})
+    return tuple(rows)
+
+
 class MeasuredGateArrivals:
     """Expected arrivals per gate for explicitly measured time intervals."""
 
@@ -49,7 +76,10 @@ class MeasuredGateArrivals:
                 if (not isfinite(start) or not isfinite(end) or not 0 <= start < end
                         or type(count) is not int or count < 0):
                     raise ValueError("arrival intervals need nonnegative counts and ordered finite times")
-                periods.append((start, end, count / (end - start)))
+                rate = count / (end - start)
+                if not isfinite(rate):
+                    raise ValueError("arrival interval rate must be finite")
+                periods.append((start, end, rate))
             periods.sort()
             if not periods or any(a[1] > b[0] for a, b in zip(periods, periods[1:])):
                 raise ValueError("each measured gate needs nonoverlapping intervals")
@@ -76,6 +106,21 @@ class MeasuredGateArrivals:
             )
             for gate_id, periods in self.intervals.items()
         }
+
+    def expected_for_complete_window(self, gate_id: str, start_sec: float, end_sec: float) -> float | None:
+        """Return an expectation for scoring only when training covers the whole window."""
+        cursor, expected = start_sec, 0.0
+        for left, right, rate in self.intervals.get(gate_id, ()):
+            if right <= cursor:
+                continue
+            if left > cursor:
+                break
+            stop = min(right, end_sec)
+            expected += rate * (stop - cursor)
+            if stop == end_sec:
+                return expected
+            cursor = stop
+        return None
 
     def describe(self) -> dict:
         return {"source": self.source, "profile_type": "measured_per_gate",

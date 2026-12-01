@@ -203,7 +203,7 @@ def score_gate_count_windows(frames, venue, windows, max_gap_sec, *,
         expected = None
         untracked = None
         if arrivals is not None:
-            expected = arrivals.expected_by_gate(start, end - start).get(gate_id)
+            expected = arrivals.expected_for_complete_window(gate_id, start, end)
         if visibility.get(gate_id) is False:
             status, detected = "gate_outside_coverage", None
         elif (len(samples) < 2 or samples[0] - start > max_gap_sec

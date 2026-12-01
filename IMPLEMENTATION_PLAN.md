@@ -6,6 +6,24 @@
 
 ## Implementation status
 
+### Current shadow-pilot workflow
+
+- Preflight the venue and camera registry, then run the synthetic rehearsal. The pilot tools record coverage changes, compare independent staff observations, and collect replay, handoff, and staff review results in one evidence index. [Pilot setup check](docs/pilot-setup-check.md) · [Synthetic rehearsal](docs/pilot-rehearsal.md) · [Pilot evidence index](docs/pilot-evidence.md)
+- Build per-gate arrival profiles from independent training counts and score them against a separate run. The simulator and venue replay accept the resulting profile. [Measured gate arrivals](docs/pilot-gate-arrivals.md)
+- Review missing and due artifacts with the read-only retention checker. The advisory relay previews recorded shadow advisories and can deliver them to an approved receiver when explicitly invoked. [Pilot data retention](docs/pilot-data-retention.md) · [Shadow advisory relay](docs/pilot-alert-delivery.md)
+- Compare candidate metric-depth positions with measured floor references and the existing homography offline. Optional SmolVLM2 scene-note recordings give staff timestamped descriptions for review alongside numeric evidence. [Metric-depth validation](docs/pilot-metric-depth.md) · [Scene notes](docs/pilot-scene-notes.md)
+
+#### Field inputs and decisions
+
+| Work | What it needs |
+| --- | --- |
+| Camera, gate, and forecast accuracy | A measured floor plan, gate and exit geometry, camera calibration with independent check points, permitted footage, separate gate training and holdout counts, and synchronized staff counts, congestion notes, and position or handoff labels. Agree on pilot acceptance targets and data retention with the venue owner before collection. |
+| Sustained capture and recovery | The intended cameras, stream settings, and edge hardware. Measure frame drops, dashboard latency, and memory and GPU use at the intended camera count during the field trial. |
+| Optional live depth | A selected metric-depth source, measured camera pose and intrinsics, and paired held-out floor measurements. Use the measured position error and valid sample coverage to decide whether to connect depth to live fusion. |
+| Venue advisory delivery | An approved receiver and operator delivery procedure. Rehearse with a loopback receiver before connecting the venue endpoint. |
+
+Security review and optimization follow the feature implementation pass. Real-camera accuracy and throughput testing remain deferred to the field trial.
+
 ### Phase 2 public benchmark and replay
 
 - The pilot preflight validates the camera geometry, independent calibration check points, clip dimensions and input timelines. The runner checks clip and calibration provenance, uses detector frames available by each forecast cut, and compares the forecast with persistence where spatial annotations support it.
@@ -34,7 +52,7 @@
 - Calibrated single-camera input, offline export, observed-density forecasting, dashboard coverage and shadow controls are implemented. Use [the venue validation guide](docs/venue-validation.md) to run a replay against independent annotations and [the edge pilot runbook](docs/edge-pilot.md) to exercise stream recovery.
 - Shared physics parameters and the trajectory fitter are implemented. The default physics still fails the speed–density check on the original four-crowd-size protocol. Measured trajectories and held-out scenes are required for a real refit. The local Python 3.12 virtual environment could not launch, so tests ran on Python 3.13.14.
 - The integrated Python suite recorded 161 passes and the original speed–density failure. The simulation-only deployment smoke and the synthetic venue replay, gate crossing and calibrated ingestion checks passed.
-- Venue measurements, MOT datasets, sustained edge throughput and operator feedback are needed to establish field performance. Optional depth and external alerting are later decisions.
+- Venue measurements, MOT datasets, sustained edge throughput and operator feedback are needed to establish field performance.
 
 **Original test baseline.** A full run before implementation produced 133 passes and one failure. In `test_fundamental_diagram_slows_with_density`, crowd speed dropped by 0.012 m/s across the sampled range. The reference curve dropped by 0.409 m/s. This test uses a different protocol from the historical stored benchmark below.
 

@@ -38,6 +38,8 @@ Set `CROWD_GATE_ARRIVALS` to an optional profile of directional counts from sepa
 
 Record held-out gate counts in a separate file with entries like `{"gate_id": "north", "start_sec": 120, "end_sec": 240, "count": 77}`. The evaluator compares those counts with tracked inward crossings and the configured expected count. A directional crossing needs consecutive positions with the same track ID and a sample gap within the configured limit.
 
+Build the runtime profile from independently measured training counts and score it on a separate run. Gate validation shows a profile expectation when training covers the whole counting window. [Measured gate-arrival profiles](pilot-gate-arrivals.md)
+
 Gate scoring checks walkable floor along the counting line and half a metre to either side at half-metre intervals or closer. If any sampled point falls outside the calibrated view or the walkable grid, the window is `gate_outside_coverage` and its count error is unavailable. For a gate at the boundary, extend the measured layout to include the approach when it is visible and within scope.
 
 ## Score held-out forecasts against persistence

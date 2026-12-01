@@ -32,9 +32,9 @@ For concurrent fixed cameras, configure a registry and run one calibrated publis
 
 Before starting a registry pilot, check the configured cameras against the agreed calibration error limit and review coverage at the gates where staff will count crossings. [Pilot setup check](pilot-setup-check.md)
 
-1. Confirm the venue’s permission to process footage and record who can view clips, calibration files, observations, and logs. Set retention and deletion periods for each. Keep actual venue data in approved edge storage outside the checkout. Use a synthetic source to test startup and ingest until this is in place.
+1. Confirm the venue’s permission to process footage and record who can view clips, calibration files, observations, and logs. Set retention and deletion periods for each. Keep actual venue data in approved edge storage outside the checkout. Use a synthetic source to test startup and ingest until this is in place. [Pilot data retention](pilot-data-retention.md)
 2. Provision the edge profile from the repository root. On Windows run `setup.bat --cuda` or `setup.bat --cpu`. On macOS or Linux run `./setup.sh --vision`, or use `./setup.sh --cuda` on Linux for the CUDA 12.8 profile. Keep a record of the device, resolved dependencies and detector checkpoint hashes. The default edge setup installs the two detectors. VLM experiments require separate provisioning.
-3. Configure the measured floor plan and gate rates with `CROWD_VENUE_LAYOUT` and `CROWD_GATE_ARRIVALS`. Set `CROWDGUARD_CALIBRATION_PATH` to a JSON file in approved local storage. Use the calibration steps below before starting observation.
+3. Configure the measured floor plan and gate rates with `CROWD_VENUE_LAYOUT` and `CROWD_GATE_ARRIVALS`. Set `CROWDGUARD_CALIBRATION_PATH` to a JSON file in approved local storage. Use the calibration steps below before starting observation. [Measured gate arrivals](pilot-gate-arrivals.md)
 4. Set `CROWDGUARD_PILOT=1`, `ENABLE_VISION=1`, and `YOLO_AUTOINSTALL=False`. Bind to `127.0.0.1` and use the dashboard on the same machine. If a separate capture service submits observations, provision `CROWDGUARD_VISION_TOKEN` via the approved secret store. The token is for posting observations and ending their sessions.
 
 **Windows PowerShell**
@@ -65,11 +65,15 @@ The CUDA worker uses the runtime DLLs supplied by the project's CUDA PyTorch whe
 
 SmolVLM2 periodically describes a frame from the live camera on the installed device. The dashboard displays each description with its capture time. The CUDA VLM runs in a separate local process from PyTorch. YOLO uses the first visible CUDA device when available and falls back to CPU when PyTorch cannot see CUDA. ByteTrack associates tracks on CPU. Set `CROWD_VISION_DEVICE` to `cpu` or a CUDA ordinal to override YOLO placement. If setup reports a VLM failure, rerun setup and choose **Y** to retry. To disable a previously enabled installation, remove `weights/.live-vlm` and restart the server.
 
+If the pilot uses scene descriptions, save timestamped notes locally for operator review. [Record scene notes](pilot-scene-notes.md)
+
 ## Calibrate a fixed camera
 
 Submit measured floor correspondences to `POST /api/vision/calibration` while capture is stopped. Send the source's `camera_id` and capture `frame_size` as `[width, height]`. Pair at least four `reference_points_img` in pixels with their `reference_points_grid` on the venue's one-metre grid. Set `coverage_polygon_grid` to the visible floor boundary, keeping all vertices inside the declared camera view.
 
 Send independent `check_points_img` and `check_points_grid` to quantify projection error. Check `fusion_ready`, `calibration_revision` and `check_rmse_m` in the response, and compare the error with the trial's agreed threshold. Start the webcam via `POST /api/vision/start` with the same `camera_id`. For a clip from that fixed camera, send `camera_id` alongside `paths` to `POST /api/vision/scan-video`. The capture reports preview until camera identity and decoded resolution match the saved calibration.
+
+When evaluating a candidate metric-depth source, use independent held-out floor points to compare its positions with the fitted homography. [Metric-depth validation](pilot-metric-depth.md)
 
 An approved external capture adapter can send person foot positions in venue grid coordinates to `POST /ingest/vision`. Send the bearer token with `camera_id`, `session_id`, a rising `sequence`, capture `timestamp` in Unix seconds, the calibrated `frame_size`, `calibration_revision` and `detections`. Each detection carries `x`, `y`, `confidence` and optional `track_id`. An empty list represents a valid empty frame. End the session with `DELETE /ingest/vision/{session_id}` when capture stops.
 
@@ -89,6 +93,8 @@ The observations command exports media timestamps and calibrated person position
 ## Review and recovery
 
 Record shadow advisories, coverage changes and camera fallback from the local dashboard and align them with staff notes. [Pilot event recording](pilot-event-recording.md)
+
+Preview the recorded advisory payloads before connecting an approved receiver. [Shadow advisory relay](pilot-alert-delivery.md)
 
 The Vision Capture panel and `/api/vision/status` report processed frames, failed reads, reconnect attempts and successful reopens, and the age of the last processed frame. Counts accumulate across reconnects and reset for a new capture run or replay clip. Processing p95 uses up to 120 recent observations. For a live camera, the clock starts when OpenCV hands the decoded frame to CrowdGuard and ends when the observation is ready. For paced replay, it starts at the scheduled media time. Measure full camera-to-dashboard latency and hardware frame drops separately during the field test.
 

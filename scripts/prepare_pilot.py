@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from backend.density import local_density
-from backend.ingress import MeasuredGateArrivals
+from backend.ingress import MeasuredGateArrivals, parse_gate_count_windows
 from backend.models import CellType
 from backend.observations import ObservationPerson, rasterize_coverage
 from backend.venue import VenueLayout
@@ -111,31 +111,6 @@ def _finite_number(value, field):
     if type(value) not in (int, float) or not isfinite(value):
         raise ValueError(f"{field} must be a finite number")
     return float(value)
-
-
-def _load_gate_counts(path, venue):
-    data = _read_json(path)
-    if not isinstance(data, list):
-        raise ValueError("gate counts must be a JSON list of manually counted windows")
-    known = {gate.gate_id for gate in venue.gates}
-    rows = []
-    seen_windows = set()
-    for row in data:
-        if not isinstance(row, dict) or not {"gate_id", "start_sec", "end_sec", "count"} <= row.keys():
-            raise ValueError("each gate count requires gate_id, start_sec, end_sec and count")
-        gate_id, count = row["gate_id"], row["count"]
-        if not isinstance(gate_id, str) or gate_id not in known:
-            raise ValueError(f"gate count references an unknown gate: {gate_id!r}")
-        start = _finite_number(row["start_sec"], "gate start_sec")
-        end = _finite_number(row["end_sec"], "gate end_sec")
-        if not 0 <= start < end or type(count) is not int or count < 0:
-            raise ValueError("gate counts need ordered nonnegative times and a nonnegative integer count")
-        window = gate_id, start, end
-        if window in seen_windows:
-            raise ValueError(f"duplicate gate count window for {gate_id}")
-        seen_windows.add(window)
-        rows.append({"gate_id": gate_id, "count": count, "start_sec": start, "end_sec": end})
-    return tuple(rows)
 
 
 def _inspect_video(path):
@@ -237,7 +212,8 @@ def load_pilot_inputs(path, *, inspect_video=False) -> PilotInputs:
         raise ValueError("spatial forecasts need a complete walkable scoring neighborhood")
     headcounts = load_manual_headcounts(paths["headcounts"]) if "headcounts" in paths else ()
     annotations = load_frames(paths["annotations"]) if "annotations" in paths else {}
-    gate_counts = _load_gate_counts(paths["gate_counts"], venue) if "gate_counts" in paths else ()
+    gate_counts = (parse_gate_count_windows(_read_json(paths["gate_counts"]), (gate.gate_id for gate in venue.gates))
+                   if "gate_counts" in paths else ())
     arrivals = MeasuredGateArrivals.load(paths["arrival_profile"]) if "arrival_profile" in paths else None
     if arrivals is not None and set(arrivals.gate_ids) - {gate.gate_id for gate in venue.gates}:
         raise ValueError("arrival profile references a gate absent from the venue")
