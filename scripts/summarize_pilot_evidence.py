@@ -1,0 +1,165 @@
+"""Index the local CrowdGuard pilot reports for review."""
+
+import argparse
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+
+
+DECISION_STATUSES = {"pass": "passed", "fail": "failed", "insufficient_data": "insufficient_data"}
+GATE_COVERAGE = {"single_camera_available", "requires_handoff", "uncovered", "unknown_gate"}
+COVERAGE_COUNTS = ("walkable_cells", "covered_walkable_cells", "uncovered_walkable_cells", "overlap_walkable_cells")
+WARNING_COUNTS = ("cuts_with_future_reference", "fully_sampled_cuts", "observed_breach_cells", "true_alert_cells",
+                  "unverified_alert_cells")
+STAFF_COUNTS = ("event_snapshots", "staff_samples", "paired_samples", "distinct_capture_timestamps")
+ADVISORY_OUTCOMES = {"confirmed_onset", "verified_clear_in_window", "repeat_for_onset", "unverified"}
+
+
+def choice(row, field, allowed):
+    value = row.get(field) if isinstance(row, dict) else None
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"Expected a recognized {field}")
+    return value
+
+
+def counts(row, fields, *, nullable=False):
+    result = {}
+    for field in fields:
+        if not isinstance(row, dict) or field not in row:
+            raise ValueError(f"Missing count {field}")
+        value = row[field]
+        if (nullable and value is None) or (type(value) is int and value >= 0):
+            result[field] = value
+        else:
+            raise ValueError(f"Expected a nonnegative count for {field}")
+    return result
+
+
+def decision_status(report):
+    return DECISION_STATUSES[choice(report, "status", DECISION_STATUSES)]
+
+
+def summarize_rehearsal(report):
+    source = choice(report, "source", {"synthetic"})
+    status = choice(report, "status", {"passed"})
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks or any(not isinstance(check, str) for check in checks):
+        raise ValueError("Expected the synthetic rehearsal checks")
+    return {"status": status, "source": source, "check_count": len(checks)}
+
+
+def summarize_preflight(report):
+    status = decision_status(report)
+    coverage = counts(report.get("coverage"), COVERAGE_COUNTS)
+    cameras, gates = report.get("cameras"), report.get("counting_gates")
+    if not isinstance(cameras, list) or not isinstance(gates, list):
+        raise ValueError("Expected camera and counting gate checks")
+    return {
+        "status": status,
+        "coverage": coverage,
+        "cameras_by_status": dict(Counter(decision_status(camera) for camera in cameras)),
+        "counting_gates_by_coverage": dict(Counter(choice(gate, "coverage", GATE_COVERAGE) for gate in gates)),
+    }
+
+
+def summarize_acceptance(report):
+    status = decision_status(report)
+    spatial_status = choice(report, "spatial_forecast_status", {"scored", "not_scored", "no_paired_reference"})
+    horizons = report.get("horizons_sec")
+    if not isinstance(horizons, dict) or not horizons:
+        raise ValueError("Expected replay acceptance results by horizon")
+    results = {}
+    for seconds, horizon in horizons.items():
+        if not seconds.isascii() or not seconds.isdecimal() or seconds.startswith("0"):
+            raise ValueError("Expected horizon keys in positive whole seconds")
+        item = {"status": decision_status(horizon)}
+        if "forecast" in horizon:
+            forecast = horizon["forecast"]
+            item["forecast"] = {"status": decision_status(forecast), **counts(forecast, ("paired_samples",), nullable=True)}
+        if "warnings" in horizon:
+            warnings = horizon["warnings"]
+            item["warnings"] = {"status": decision_status(warnings), **counts(warnings, WARNING_COUNTS, nullable=True)}
+        if len(item) == 1:
+            raise ValueError("Expected forecast or warning results for each horizon")
+        results[seconds] = item
+    return {"status": status, "spatial_forecast_status": spatial_status, "horizons_sec": results}
+
+
+def summarize_staff_review(report):
+    status = choice(report, "status", {"compared", "insufficient_data"})
+    sample_counts = counts(report, STAFF_COUNTS)
+    unmatched = sample_counts["staff_samples"] - sample_counts["paired_samples"]
+    if unmatched < 0:
+        raise ValueError("Paired sample count exceeds the staff sample count")
+    return {"status": status, **sample_counts, "unmatched_samples": unmatched}
+
+
+def summarize_advisory_review(report):
+    status = choice(report, "status", {"compared", "insufficient_data"})
+    outcomes = report.get("outcomes")
+    if not isinstance(outcomes, dict) or outcomes.keys() - ADVISORY_OUTCOMES:
+        raise ValueError("Expected advisory outcome counts")
+    return {
+        "status": status,
+        **counts(report, ("event_snapshots", "staff_windows")),
+        "outcomes": counts(outcomes, outcomes.keys()),
+    }
+
+
+def summarize_file(path, summarize):
+    if path is None:
+        return {"status": "missing"}
+    payload = path.read_bytes()
+    report = json.loads(payload.decode("utf-8-sig"))
+    if not isinstance(report, dict) or type(report.get("format_version")) is not int or report["format_version"] != 1:
+        raise ValueError("Expected a version 1 pilot report")
+    return {**summarize(report), "sha256": sha256(payload).hexdigest()}
+
+
+def summarize_evidence(*, rehearsal=None, preflight=None, replay_acceptance=None, staff_review=None, advisory_review=None):
+    sources = {
+        "synthetic_rehearsal": (rehearsal, summarize_rehearsal),
+        "setup_preflight": (preflight, summarize_preflight),
+        "replay_acceptance": (replay_acceptance, summarize_acceptance),
+        "staff_headcounts": (staff_review, summarize_staff_review),
+        "staff_advisories": (advisory_review, summarize_advisory_review),
+    }
+    evidence = {}
+    for name, (path, summarize) in sources.items():
+        try:
+            evidence[name] = summarize_file(path, summarize)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Could not index {name}. {exc}") from exc
+    return {
+        "format_version": 1,
+        "evidence": evidence,
+        "counts_by_status": dict(Counter(item["status"] for item in evidence.values())),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rehearsal", type=Path, help="JSON from smoke_pilot.py")
+    parser.add_argument("--preflight", type=Path, help="JSON from check_pilot_setup.py")
+    parser.add_argument("--replay-acceptance", type=Path, help="JSON from check_pilot_report.py")
+    parser.add_argument("--staff-review", type=Path, help="JSON from review_pilot_events.py")
+    parser.add_argument("--advisory-review", type=Path, help="JSON from review_pilot_advisories.py")
+    parser.add_argument("--out", type=Path, help="new JSON file (default: stdout)")
+    args = parser.parse_args()
+    try:
+        summary = summarize_evidence(rehearsal=args.rehearsal, preflight=args.preflight,
+                                     replay_acceptance=args.replay_acceptance, staff_review=args.staff_review,
+                                     advisory_review=args.advisory_review)
+        document = json.dumps(summary, indent=2, allow_nan=False) + "\n"
+        if args.out is None:
+            print(document, end="")
+        else:
+            with args.out.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(document)
+    except (OSError, ValueError) as exc:
+        parser.exit(2, f"Pilot evidence index failed. {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

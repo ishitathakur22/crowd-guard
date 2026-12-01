@@ -45,3 +45,5 @@ Use a new output path for each decision. Omit `--out` to read the decision JSON 
 | `3` | The report lacked the evidence to decide at least one criterion. |
 
 When a report has both failed and insufficient criteria, the combined decision is `fail` and the output retains each criterion's status. Threshold checks are inclusive. Review venue readiness and real-time performance separately with the field trial. [Edge pilot runbook](edge-pilot.md#review-and-recovery)
+
+Collect this decision with the setup, rehearsal, and staff review reports for the pilot review. [Pilot evidence index](pilot-evidence.md)

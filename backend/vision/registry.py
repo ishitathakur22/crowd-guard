@@ -78,8 +78,8 @@ class CameraRegistry:
             for priority, calibration in enumerate(self._calibrations.values(), start=1)
         ]
 
-    def coverage_summary(self, walkable, *, gates=()) -> dict:
-        """Describe walkable camera coverage and visibility around counting gates."""
+    def walkable_masks(self, walkable) -> dict[str, np.ndarray]:
+        """Return the calibrated walkable cells for each camera in registry order."""
         mask = np.asarray(walkable)
         grid_shapes = {
             (camera.aggregator.grid_height, camera.aggregator.grid_width)
@@ -89,10 +89,16 @@ class CameraRegistry:
             raise ValueError("Walkable mask must be a boolean array matching the calibrated venue grid")
 
         height, width = mask.shape
-        views = {
+        return {
             camera_id: rasterize_coverage(camera.coverage, width, height) & mask
             for camera_id, camera in self._calibrations.items()
         }
+
+    def coverage_summary(self, walkable, *, gates=()) -> dict:
+        """Describe walkable camera coverage and visibility around counting gates."""
+        mask = np.asarray(walkable)
+        views = self.walkable_masks(mask)
+        height, width = mask.shape
         counts = np.zeros(mask.shape, dtype=np.intp)
         for view in views.values():
             counts += view

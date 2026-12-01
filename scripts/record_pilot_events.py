@@ -1,17 +1,18 @@
 """Record local CrowdGuard shadow-pilot status and advisories to JSONL."""
 
 import argparse
-from hashlib import sha256
 import json
 from pathlib import Path
+import sys
 from time import monotonic, time
 
 from websockets.exceptions import WebSocketException
 
-if __package__:
-    from .record_handoffs import finite_number, open_dashboard_websocket
-else:
-    from record_handoffs import finite_number, open_dashboard_websocket
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.observations import summarize_coverage_mask
+from scripts.record_handoffs import finite_number, open_dashboard_websocket
 
 
 def _optional_number(value):
@@ -24,17 +25,6 @@ def _metadata_label(value):
     if value is not None and (not isinstance(value, str) or not value.strip() or "://" in value):
         raise ValueError("Expected a dashboard label in shadow-pilot metadata")
     return value
-
-
-def _coverage_summary(mask):
-    if mask is None:
-        return None, None
-    if not isinstance(mask, list) or not all(
-        isinstance(row, list) and all(type(cell) is bool for cell in row) for row in mask
-    ):
-        raise ValueError("Expected a boolean coverage grid in shadow-pilot metadata")
-    fingerprint = sha256(json.dumps(mask, separators=(",", ":")).encode("ascii")).hexdigest()
-    return sum(sum(row) for row in mask), fingerprint
 
 
 def _camera_status(row):
@@ -80,7 +70,7 @@ def extract_pilot_state(message):
     observation = state["observation"]
     if observation.get("shadow_mode") is not True:
         raise ValueError("The local CrowdGuard server must be in shadow mode")
-    covered_cells, coverage_sha256 = _coverage_summary(observation.get("coverage"))
+    covered_cells, coverage_sha256 = summarize_coverage_mask(observation.get("coverage"))
     cameras = sorted((_camera_status(camera) for camera in observation.get("cameras", [])),
                      key=lambda row: row["camera_id"])
     forecast_available = bool(state.get("predictions"))

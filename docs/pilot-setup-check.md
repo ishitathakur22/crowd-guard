@@ -21,3 +21,5 @@ Omit `--out` to read the JSON report from standard output. Choose a new report p
 | `3` | No check failed and at least one camera lacks independent check points. |
 
 Use a passing report to proceed to the synthetic pilot rehearsal. Validate actual counting, handoff accuracy, and sustained capture performance during the field trial. [Synthetic rehearsal](pilot-rehearsal.md)
+
+When staff will take headcounts, export the footprint from the same venue and camera registry before the trial. [Staff counting area](pilot-staff-coverage.md)

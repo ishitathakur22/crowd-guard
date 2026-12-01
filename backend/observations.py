@@ -1,6 +1,7 @@
 """Per-camera observation contract shared by ingestion and the engine."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 from math import isfinite
 
@@ -91,6 +92,18 @@ def covered_people(people, coverage):
                 continue
             seen.add(person.track_id)
         yield person
+
+
+def summarize_coverage_mask(mask):
+    """Return the covered cell count and canonical fingerprint of a JSON mask."""
+    if mask is None:
+        return None, None
+    if not isinstance(mask, list) or not all(
+        isinstance(row, list) and all(type(cell) is bool for cell in row) for row in mask
+    ):
+        raise ValueError("Expected a boolean coverage grid")
+    fingerprint = sha256(json.dumps(mask, separators=(",", ":")).encode("ascii")).hexdigest()
+    return sum(sum(row) for row in mask), fingerprint
 
 
 def namespaced_track_id(frame: ObservationFrame, track_id: int | str) -> str:

@@ -1,0 +1,14 @@
+# Index the pilot evidence
+
+Use the evidence index to review local reports from the same pilot together. Supply the JSON reports from the synthetic rehearsal, setup preflight, replay acceptance check, and staff headcount review. Each input is optional. [Synthetic rehearsal](pilot-rehearsal.md) · [Setup preflight](pilot-setup-check.md) · [Replay acceptance](pilot-acceptance.md) · [Staff headcount review](pilot-staff-review.md)
+
+```powershell
+New-Item -ItemType Directory -Force reports
+python scripts/summarize_pilot_evidence.py --rehearsal reports/pilot-rehearsal.json --preflight reports/pilot-setup.json --replay-acceptance pilot-results/acceptance.json --staff-review reports/pilot-staff-review.json --out reports/pilot-evidence.json
+```
+
+Omit `--out` for standard output. Use a new report path when saving the JSON. The index records the SHA-256 of each report and includes aggregate coverage, evidence counts per horizon, and matched and unmatched staff sample totals. Use each source report to investigate detailed results and confirm its scope.
+
+If the pilot includes a staff advisory comparison, pass its report with `--advisory-review reports/pilot-advisory-review.json`. The index includes counts of watched windows and advisory outcomes.
+
+The index reports each source separately. An omitted report is `missing`. A preflight or replay decision can be `passed`, `failed`, or `insufficient_data`. The rehearsal produces a report after a successful synthetic run. Staff reviews report `compared` or `insufficient_data`, according to the evidence available. The command exits with `0` when it emits a summary and `2` for invalid input or an unusable output path. Review field performance using the trial's agreed measurements. [Edge pilot runbook](edge-pilot.md#review-and-recovery)
