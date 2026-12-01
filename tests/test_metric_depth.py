@@ -1,6 +1,7 @@
 from hashlib import sha256
 import json
 from struct import pack
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 cv2 = pytest.importorskip("cv2")
 
 from backend.vision.calibration import CameraCalibration
+from backend.vision import metric_depth
 from backend.vision.metric_depth import MetricDepth
 
 
@@ -79,7 +81,7 @@ def inputs(tmp_path):
 
 def test_real_opencv_network_reads_pinned_rgb_map_and_projects_calibrated_points(inputs):
     manifest, _model, config, calibration = inputs
-    runtime = MetricDepth.from_file(manifest, calibration)
+    runtime = MetricDepth.from_file(manifest, calibration, device="cpu")
     runtime.check_model()
     frame = np.zeros((60, 100, 3), dtype=np.uint8)
     frame[:, :50, 2] = 255
@@ -88,6 +90,7 @@ def test_real_opencv_network_reads_pinned_rgb_map_and_projects_calibrated_points
     depth = runtime.predict(frame)
 
     assert runtime.model_sha256 == config["model_sha256"]
+    assert runtime.device == runtime.requested_device == "cpu"
     assert depth.shape == (60, 100)
     assert depth[30, 20] == pytest.approx(5)
     assert depth[30, 80] == pytest.approx(4)
@@ -101,7 +104,7 @@ def test_real_opencv_network_reads_pinned_rgb_map_and_projects_calibrated_points
 
 def test_rejects_wrong_frame_map_and_binding(inputs):
     manifest, _model, _config, calibration = inputs
-    runtime = MetricDepth.from_file(manifest, calibration)
+    runtime = MetricDepth.from_file(manifest, calibration, device="cpu")
     with pytest.raises(ValueError, match="matching the measured calibration"):
         runtime.predict(np.ones((20, 20, 3), dtype=np.uint8))
     with pytest.raises(ValueError, match="matching the measured calibration"):
@@ -151,3 +154,96 @@ def test_wrong_single_channel_map_is_rejected_before_import(inputs, monkeypatch)
     monkeypatch.setattr(cv2.dnn, "readNetFromONNX", lambda *_: pytest.fail("native ONNX import was attempted"))
     with pytest.raises(ValueError, match="ONNX output shape"):
         MetricDepth.from_file(manifest, calibration)
+
+
+def test_explicit_cuda_checks_provider_and_preserves_pinned_model_bytes(inputs, monkeypatch):
+    manifest, model, _config, calibration = inputs
+    entries = {}
+    options = SimpleNamespace(add_session_config_entry=entries.__setitem__)
+    calls = []
+
+    def run(outputs, arguments):
+        assert outputs == ["depth"]
+        blob = arguments["image"]
+        assert blob.shape == (1, 3, 4, 8) and blob.dtype == np.float32
+        calls.append("run")
+        return [blob[:, :1] + 4]
+
+    def create_session(weights, *, sess_options, providers):
+        assert weights == model.read_bytes() and sess_options is options
+        assert entries == {"session.disable_cpu_ep_fallback": "1"}
+        assert providers == [("CUDAExecutionProvider", {"device_id": 2, "use_tf32": "0",
+                                                        "cudnn_conv_algo_search": "HEURISTIC"})]
+        return SimpleNamespace(
+            get_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            disable_fallback=lambda: calls.append("fallback disabled"),
+            get_inputs=lambda: [SimpleNamespace(name="image")], get_outputs=lambda: [SimpleNamespace(name="depth")],
+            run=run,
+        )
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(
+        get_available_providers=lambda: ["CUDAExecutionProvider"],
+        preload_dlls=lambda *, directory: calls.append(directory),
+        SessionOptions=lambda: options,
+        InferenceSession=create_session,
+    ))
+    monkeypatch.setattr(metric_depth, "_cpu_runner", lambda _weights: pytest.fail("explicit CUDA tried CPU"))
+    runtime = MetricDepth.from_file(manifest, calibration, device=" CUDA:2 ")
+    frame = np.zeros((60, 100, 3), dtype=np.uint8)
+    frame[:, :50, 2] = 255
+    depth = runtime.predict(frame)
+
+    assert runtime.device == runtime.requested_device == "cuda:2"
+    assert depth[30, 20] == pytest.approx(5)
+    assert calls == ["", "fallback disabled", "run", "run"]
+
+
+def test_explicit_cuda_rejects_session_that_silently_substitutes_cpu(inputs, monkeypatch):
+    manifest, _model, _config, calibration = inputs
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(
+        get_available_providers=lambda: ["CUDAExecutionProvider"],
+        SessionOptions=lambda: SimpleNamespace(add_session_config_entry=lambda *_args: None),
+        InferenceSession=lambda *_args, **_options: SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"]),
+    ))
+    monkeypatch.setattr(metric_depth, "_cpu_runner", lambda _weights: pytest.fail("explicit CUDA tried CPU"))
+
+    with pytest.raises(ValueError, match="cuda:0 with CPU operator fallback disabled"):
+        MetricDepth.from_file(manifest, calibration, device="cuda")
+
+
+@pytest.mark.parametrize(("cuda_seconds", "cpu_seconds", "expected_device"), [
+    (0.002, 0.005, "cuda:0"), (0.009, 0.003, "cpu"),
+])
+def test_auto_uses_the_faster_warmed_model_route(inputs, monkeypatch, cuda_seconds, cpu_seconds, expected_device):
+    manifest, _model, _config, calibration = inputs
+    calls = {"cuda:0": 0, "cpu": 0}
+
+    def runner(device):
+        def run(blob):
+            calls[device] += 1
+            return blob[:, :1] + 4
+
+        return run
+
+    monkeypatch.setattr(metric_depth, "_cuda_runner", lambda _weights, device: runner(device))
+    monkeypatch.setattr(metric_depth, "_cpu_runner", lambda _weights: runner("cpu"))
+    times = iter([0.0, cuda_seconds] * 3 + [0.0, cpu_seconds] * 3)
+    monkeypatch.setattr(metric_depth, "perf_counter", lambda: next(times))
+    runtime = MetricDepth.from_file(manifest, calibration)
+
+    assert runtime.requested_device == "auto" and runtime.device == expected_device
+    assert runtime.device_timings_ms == {"cuda:0": cuda_seconds * 1000, "cpu": cpu_seconds * 1000}
+    assert not runtime.cuda_unavailable_reason
+    assert calls == {"cuda:0": 4, "cpu": 4}
+
+
+def test_auto_reports_cuda_unavailability_and_keeps_working_cpu_path(inputs, monkeypatch):
+    manifest, _model, _config, calibration = inputs
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(get_available_providers=lambda: ["CPUExecutionProvider"]))
+
+    runtime = MetricDepth.from_file(manifest, calibration)
+    runtime.check_model()
+
+    assert runtime.device == "cpu"
+    assert "CUDA execution provider" in runtime.cuda_unavailable_reason
+    assert runtime.device_timings_ms == {}

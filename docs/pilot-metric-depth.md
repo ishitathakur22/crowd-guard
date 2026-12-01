@@ -4,7 +4,13 @@
 
 Depth is optional in shadow mode. Provide a trusted local ONNX model and a measured camera pose for each camera that uses it. CrowdGuard binds the depth config to the exact floor calibration revision. Get the revision from the calibration response, `/api/vision/calibration`, or the pilot preflight.
 
-The OpenCV CPU provider expects one fixed-shape `float32` input `[1, 3, height, width]` and one `float32` output `[1, 1, height, width]` on the same pixel lattice. The input is RGB scaled to `[0, 1]` and resized to the configured input size. Put any further normalization in the ONNX graph. Each output value is depth along the camera's forward axis in metres. Package the model's tensors in the ONNX file and record its SHA-256 after export.
+Both the OpenCV CPU and ONNX Runtime CUDA providers expect one fixed-shape `float32` input `[1, 3, height, width]` and one `float32` output `[1, 1, height, width]` on the same pixel lattice. The input is RGB scaled to `[0, 1]` and resized to the configured input size. Put any further normalization in the ONNX graph. Each output value is depth along the camera's forward axis in metres. Package the model's tensors in the ONNX file and record its SHA-256 after export.
+
+Depth defaults to `auto`. When both providers can run the exact model, the worker compares three warm synchronous runs on each and selects the lower median. Install the optional CUDA provider in the same Python environment as CrowdGuard on a Windows or Linux machine with a compatible NVIDIA driver. The provider has its own CUDA libraries. [ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r requirements-depth-cuda.txt
+```
 
 Save a depth config in approved local storage. Resolve `camera_model` and `model_path` relative to this file, or use absolute paths. Use the actual camera revision, digest and model input dimensions in place of the example values.
 
@@ -25,9 +31,12 @@ For a built-in camera, set the config before starting the shadow-pilot server. S
 ```powershell
 $env:CROWDGUARD_METRIC_DEPTH_CONFIG = 'C:\pilot\north-depth.json'
 $env:CROWDGUARD_METRIC_DEPTH_MODE = 'compare'
+$env:CROWDGUARD_METRIC_DEPTH_DEVICE = 'auto'
 ```
 
 On a publisher command, add `--metric-depth-config C:\pilot\north-depth.json --metric-depth-mode compare`. For publisher `screen` or `fuse`, also pass `--metric-depth-venue C:\pilot\venue.json` with the same measured layout used on the server. This lets the publisher check wall cells before screening a detection or submitting a depth position. Omit the camera's depth config to use the standard calibrated homography.
+
+Use `CROWDGUARD_METRIC_DEPTH_DEVICE=cpu` or `--metric-depth-device cpu` on a publisher to select OpenCV. Use `cuda:0` or another visible CUDA ordinal to require that GPU. An explicit CUDA probe fails if the provider or model needs CPU operator fallback. In automatic mode, a model that cannot run on CUDA can still use OpenCV. Preflight shows candidate timings when both providers run and the CUDA failure reason when it uses the CPU path. [Pilot preflight](pilot-setup-check.md)
 
 | Mode | Live observation policy |
 | --- | --- |
@@ -37,9 +46,9 @@ On a publisher command, add `--metric-depth-config C:\pilot\north-depth.json --m
 
 The runtime starts at most one depth sample every 0.5 seconds. Compare inference runs in the background. Screen and fuse wait up to 0.15 seconds by default. Use `CROWDGUARD_METRIC_DEPTH_TIMEOUT_SEC` or the publisher's `--metric-depth-timeout-sec` to set a deadline from 0.01 to 1 second. Frames between depth attempts and frames with unavailable, invalid, or late depth use homography. Depth uses the same camera frame as the detection and the same measured footprint.
 
-The local dashboard and `/api/vision/status` show depth mode and counters under capture health. External publishers emit aggregate status to standard error. Mean shift is the distance between the two estimates. Independent surveyed points provide the accuracy reference. Start in compare mode and score held-out floor points before enabling screening or fusion. [Pilot preflight](pilot-setup-check.md)
+The local dashboard and `/api/vision/status` show the selected device, depth mode, and counters under capture health. External publishers emit aggregate status to standard error. Mean shift is the distance between the two estimates. Independent surveyed points provide the accuracy reference. Start in compare mode and score held-out floor points before enabling screening or fusion. [Pilot preflight](pilot-setup-check.md)
 
-If the busy-skip count keeps growing and depth samples stop completing, the model may be stuck in a native inference call. The camera continues publishing homography observations. Restart the server or publisher process to recover the depth worker.
+The native worker has a 45-second startup deadline and a separate five-second inference watchdog. A missed screen or fuse deadline falls back immediately for that frame. A stalled native request causes the worker process to be terminated, then a later sample starts a replacement with a 0.5–8 second retry backoff. The camera continues publishing homography observations while depth recovers. Check restart, timeout, and recovery counts in capture health.
 
 ## Score held-out floor positions
 

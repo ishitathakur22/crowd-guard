@@ -137,24 +137,46 @@ def test_preflight_rejects_nonfinite_projection_limit(pilot_files):
 
 
 def test_metric_depth_preflight_loads_each_requested_camera_and_reports_digest(pilot_files, tmp_path, monkeypatch):
-    from backend.vision.metric_depth import MetricDepth
+    from backend.vision import depth_worker
 
     path = tmp_path / "east-depth.json"
     models = []
     probes = []
 
-    def load(config, calibration):
-        models.append((config, calibration.camera_id, calibration.frame_size))
-        return SimpleNamespace(model_sha256="a" * 64, check_model=lambda: probes.append(calibration.camera_id))
+    def load(config, calibration, walls, device):
+        models.append((config, calibration.camera_id, calibration.frame_size, tuple(walls), device))
+        return SimpleNamespace(open=lambda: probes.append("open"), close=lambda: probes.append("close"),
+                               status=lambda: {"model_sha256": "a" * 64, "requested_device": "cuda:0", "device": "cuda:0"})
 
-    monkeypatch.setattr(MetricDepth, "from_file", load)
-    report = preflight(pilot_files, metric_depth_configs=[("east", path)])
+    monkeypatch.setattr(depth_worker, "DepthWorker", load)
+    report = preflight(pilot_files, metric_depth_configs=[("east", path)], metric_depth_device="cuda:0")
 
-    assert models == [(path, "east", (100, 60))]
-    assert probes == ["east"]
+    assert models == [(path, "east", (100, 60), (), "cuda:0")]
+    assert probes == ["open", "close"]
     assert report["metric_depth"] == [{"camera_id": "east", "status": "probed", "model_sha256": "a" * 64,
+                                       "frame_size": (100, 60), "requested_device": "cuda:0", "device": "cuda:0",
                                        "calibration_revision": report["cameras"][1]["calibration_revision"]}]
     assert str(path) not in json.dumps(report)
+
+
+def test_preflight_accepts_single_camera_and_reports_worker_timeout(pilot_files, tmp_path, monkeypatch):
+    from backend.vision import depth_worker
+
+    def stalled_probe():
+        raise depth_worker.WorkerUnavailable("Metric-depth worker startup timed out")
+
+    closed = []
+    monkeypatch.setattr(depth_worker, "DepthWorker", lambda *_: SimpleNamespace(
+        open=stalled_probe, close=lambda: closed.append(True),
+    ))
+    venue, registry = pilot_files
+    calibration = registry.parent / "west.json"
+    options = {"calibration_path": calibration, "max_calibration_rmse_m": 0.25}
+    single = check_pilot_setup.check_setup(venue, **options)
+    assert [camera["camera_id"] for camera in single["cameras"]] == ["west"]
+    with pytest.raises(ValueError, match="model probe failed for west.*timed out"):
+        check_pilot_setup.check_setup(venue, metric_depth_configs=[("west", tmp_path / "depth.json")], **options)
+    assert closed == [True]
 
 
 @pytest.mark.parametrize(("entries", "message"), [

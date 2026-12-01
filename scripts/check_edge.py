@@ -64,6 +64,13 @@ def inspect_nvidia():
         return {"status": "failed", "devices": [], "error": (getattr(exc, "stderr", None) or str(exc)).strip()}
 
 
+def installed_version(name):
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
 def inspect_packages():
     pins = {
         name: pin
@@ -74,10 +81,7 @@ def inspect_packages():
     }
     packages = {}
     for name in ("numpy", "torch", "torchvision", "ultralytics", "opencv-python", "lap"):
-        try:
-            installed = metadata.version(name)
-        except metadata.PackageNotFoundError:
-            installed = None
+        installed = installed_version(name)
         packages[name] = {
             "installed": installed,
             "pin": pins[name],
@@ -139,6 +143,53 @@ def inspect_bytetrack():
         return {"status": "unavailable", "error": str(exc)}
     except (ImportError, OSError, ValueError, RuntimeError, AttributeError) as exc:
         return {"status": "failed", "error": str(exc)}
+
+
+def inspect_placement(torch):
+    configured = os.environ.get("CROWD_VISION_DEVICE", "auto").strip().lower()
+    try:
+        configured = parse_device(configured)
+    except argparse.ArgumentTypeError:
+        configured = "invalid"
+    application_device = None
+    error = None
+    if configured == "invalid":
+        error = "CROWD_VISION_DEVICE must be auto, cpu, or cuda:N"
+    elif torch is None:
+        error = "PyTorch could not be imported"
+    else:
+        try:
+            application_device = import_module("backend.vision.model_manager").resolve_device(configured)
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            error = str(exc)
+
+    # Older installations use an empty marker for the CPU worker.
+    try:
+        marker = (ROOT / "weights" / ".live-vlm").read_text(encoding="ascii").strip() or "cpu"
+    except FileNotFoundError:
+        vlm = {"status": "disabled", "configured_device": None}
+    except (OSError, UnicodeError):
+        vlm = {"status": "unavailable", "configured_device": None}
+    else:
+        supported = marker in ("cpu", "cuda")
+        vlm = {"status": "configured" if supported else "unavailable",
+               "configured_device": marker if supported else None}
+
+    enabled = os.environ.get("ENABLE_VISION", "1").strip().lower() not in ("0", "false", "no")
+    profile = "local" if enabled else "disabled"
+    if enabled and os.environ.get("CROWDGUARD_CAMERA_REGISTRY"):
+        profile = "external_publishers"
+    return {
+        "vision_profile": profile,
+        "configured_yolo_device": configured,
+        "application_yolo_device": application_device,
+        "application_yolo_error": error,
+        "bytetrack_association_device": "cpu",
+        "simulation_device": "cpu",
+        "smolvlm2": vlm,
+        "metric_depth": {"onnxruntime_gpu": installed_version("onnxruntime-gpu"),
+                         "onnxruntime_cpu": installed_version("onnxruntime")},
+    }
 
 
 def inspect_checkpoint(path):
@@ -247,8 +298,6 @@ def measure_inference(path, frames, mode, torch, *, device, image=None, video=No
 
 
 def collect_report(weights, inference, frames, *, device="auto", require_cuda=False, image=None, video=None):
-    explicit_cuda = device.startswith("cuda:")
-    cuda_index = int(device.split(":")[1]) if explicit_cuda else 0
     packages = inspect_packages()
     try:
         torch = import_module("torch")
@@ -256,8 +305,13 @@ def collect_report(weights, inference, frames, *, device="auto", require_cuda=Fa
         torch = None
         pytorch = {"status": "unavailable", "error": str(exc),
                    "cpu": {"status": "unavailable"}, "cuda": {"status": "unavailable"}}
-    else:
+    placement = inspect_placement(torch)
+    selected = placement["application_yolo_device"] if device == "auto" else device
+    selected_cuda = selected is not None and selected.startswith("cuda:")
+    if torch is not None:
+        cuda_index = int(selected.split(":")[1]) if selected_cuda else 0
         pytorch = inspect_torch(torch, cuda_index)
+    placement.update(selected_test_device=selected, cuda_tensor_status=pytorch["cuda"]["status"])
     bytetrack = inspect_bytetrack()
     checkpoints = {
         "person": inspect_checkpoint(weights),
@@ -272,7 +326,11 @@ def collect_report(weights, inference, frames, *, device="auto", require_cuda=Fa
             reason = "local person checkpoint is unavailable"
         elif pytorch["cpu"]["status"] != "ok":
             reason = "PyTorch is unavailable or its CPU check failed"
-        elif (explicit_cuda or require_cuda) and pytorch["cuda"]["status"] != "ok":
+        elif selected is None:
+            reason = placement["application_yolo_error"] or "The application could not select a YOLO device"
+        elif require_cuda and not selected_cuda:
+            reason = "The configured YOLO device is not CUDA"
+        elif selected_cuda and pytorch["cuda"]["status"] != "ok":
             reason = "Requested CUDA device did not pass the tensor check"
         elif inference == "track" and bytetrack["status"] != "ok":
             reason = "ByteTrack preflight failed"
@@ -281,9 +339,6 @@ def collect_report(weights, inference, frames, *, device="auto", require_cuda=Fa
         if reason:
             measurement = {"status": "skipped", "mode": inference, "reason": reason}
         else:
-            selected = device
-            if device == "auto":
-                selected = f"cuda:{cuda_index}" if pytorch["cuda"]["status"] == "ok" else "cpu"
             try:
                 measurement = measure_inference(weights, frames, inference, torch, device=selected,
                                                 image=image, video=video)
@@ -293,6 +348,7 @@ def collect_report(weights, inference, frames, *, device="auto", require_cuda=Fa
     return {
         "python": inspect_python(), "nvidia": inspect_nvidia(), "packages": packages,
         "pytorch": pytorch, "bytetrack": bytetrack, "checkpoints": checkpoints,
+        "placement": placement,
         "requested_device": device, "test_input": test_asset, "inference": measurement,
     }
 
@@ -312,7 +368,8 @@ def main(argv=None):
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="local person checkpoint")
     parser.add_argument("--inference", choices=("detect", "track"), help="time the requested worker mode")
     parser.add_argument("--frames", type=int, default=5, help="number of frames to time after warmup")
-    parser.add_argument("--device", type=parse_device, default="auto", help="auto, cpu or a visible CUDA device such as cuda:1")
+    parser.add_argument("--device", type=parse_device, default="auto",
+                        help="auto follows the app's CROWD_VISION_DEVICE, or select cpu or cuda:N explicitly")
     parser.add_argument("--require-cuda", action="store_true", help="require a working CUDA device for this check")
     media = parser.add_mutually_exclusive_group()
     media.add_argument("--image", type=Path, help="local image with people, repeated across frames")
@@ -336,10 +393,12 @@ def main(argv=None):
                                 image=args.image.resolve() if args.image else None,
                                 video=args.video.resolve() if args.video else None)
     print(json.dumps(report, indent=2, allow_nan=False))
-    failed = (args.inference and report["inference"]["status"] != "ok"
-              or (args.require_cuda or args.device.startswith("cuda:"))
-              and report["pytorch"]["cuda"]["status"] != "ok")
-    return int(bool(failed))
+    selected = report.get("placement", {}).get("selected_test_device") or ""
+    inference_failed = args.inference is not None and report["inference"]["status"] != "ok"
+    cuda_requested = args.require_cuda or args.device.startswith("cuda:")
+    cuda_failed = cuda_requested and report["pytorch"]["cuda"]["status"] != "ok"
+    wrong_placement = args.require_cuda and not selected.startswith("cuda:")
+    return int(inference_failed or cuda_failed or wrong_placement)
 
 
 if __name__ == "__main__":

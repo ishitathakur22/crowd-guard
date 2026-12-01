@@ -213,6 +213,9 @@ def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch, c
             assert source == 2
             return SimpleNamespace()
 
+        async def close_metric_depth(self):
+            pass
+
         async def run_capture(self, cap, source, camera_id, *, require_calibration):
             assert source == "camera" and camera_id == CALIBRATION.camera_id
             assert require_calibration is True

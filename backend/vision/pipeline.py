@@ -69,7 +69,8 @@ class VisionPipeline:
     def __init__(self, source=0, grid_width=100.0, grid_height=100.0, *,
                  calibration_path=None, person_weights=None, include_traffic=True,
                  include_scene_descriptions=True, metric_depth_config=None, metric_depth_mode="compare",
-                 metric_depth_timeout=DEPTH_TIMEOUT_SEC, metric_depth_allowed=True, metric_depth_walls=()):
+                 metric_depth_timeout=DEPTH_TIMEOUT_SEC, metric_depth_allowed=True, metric_depth_walls=(),
+                 metric_depth_device="auto"):
         if calibration_path is not None:
             self.CALIBRATION_FILE = Path(calibration_path)
         self.source = source
@@ -84,7 +85,7 @@ class VisionPipeline:
         self._stop_requested = asyncio.Event()
         self._calibration_epoch = 0
         self._metric_depth = LiveDepth(metric_depth_config, mode=metric_depth_mode, timeout=metric_depth_timeout,
-                                      allowed=metric_depth_allowed, walls=metric_depth_walls)
+                                      allowed=metric_depth_allowed, walls=metric_depth_walls, device=metric_depth_device)
 
         self.workers = {
             "crowd": YOLOWorker(str(person_weights or WEIGHTS_DIR / "yolov8n.pt"),
@@ -239,6 +240,11 @@ class VisionPipeline:
         self._capture_source = "camera"
         return self._metric_depth.prepare(camera_id, self.calibration)
 
+    async def close_metric_depth(self):
+        """Release a potentially stalled depth process without blocking the capture loop."""
+        if self._metric_depth.configured:
+            await asyncio.to_thread(self._metric_depth.close)
+
     def metric_depth_status(self):
         return self._metric_depth.status(self.calibration, replay=self._capture_source == "replay")
 
@@ -317,11 +323,18 @@ class VisionPipeline:
         replay = _is_replay_source(self.source)
         self._capture_source = "replay" if replay else "camera"
         camera_id = "unbound-replay" if replay else f"webcam:{self.source}"
-        if not replay and not await asyncio.to_thread(self.prepare_metric_depth, camera_id):
-            self._status("unavailable")
-            return
-        cap = await self.open_capture(self.source)
+        if not replay and self._metric_depth.configured and self.calibration is not None:
+            camera_id = self.calibration.camera_id
+        try:
+            if not replay and not await asyncio.to_thread(self.prepare_metric_depth, camera_id):
+                self._status("unavailable")
+                return
+            cap = await self.open_capture(self.source)
+        except BaseException:
+            await self.close_metric_depth()
+            raise
         if cap is None:
+            await self.close_metric_depth()
             self._status("unavailable")
             return
         await self.run_capture(cap, "replay" if replay else "camera", camera_id)
@@ -490,12 +503,18 @@ class VisionPipeline:
             end_status = "error"
             logger.exception("Vision capture failed")
         finally:
-            if cap is not None:
-                await _close_capture(cap)
-            self.cap = None
-            self.running = False
-            self.mode = "idle"
-            self._status("stopped" if self._stop_requested.is_set() else end_status, session_id)
+            try:
+                if cap is not None:
+                    await _close_capture(cap)
+            finally:
+                self.cap = None
+                self.running = False
+                self.mode = "idle"
+                try:
+                    self._status("stopped" if self._stop_requested.is_set() else end_status, session_id)
+                finally:
+                    if source == "camera":
+                        await self.close_metric_depth()
 
     @staticmethod
     def video_paths(paths):

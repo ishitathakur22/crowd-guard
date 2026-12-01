@@ -1,0 +1,3 @@
+# Optional depth CUDA provider for Windows and Linux x86-64.
+# The extra runtime libraries are separate from the PyTorch CUDA wheel.
+onnxruntime-gpu[cuda,cudnn]==1.32.0

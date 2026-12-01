@@ -9,7 +9,6 @@ pytest.importorskip("cv2")
 pytest.importorskip("torch")
 
 from backend.vision import live_depth
-from backend.vision.metric_depth import MetricDepth
 from scripts import publish_camera
 
 
@@ -24,7 +23,19 @@ def prepare(monkeypatch, calibration, runtime, **options):
     runtime.camera_id = calibration.camera_id
     runtime.frame_size = calibration.frame_size
     runtime.calibration_revision = calibration.revision
-    monkeypatch.setattr(MetricDepth, "from_file", lambda _path, _calibration: runtime)
+    def worker(_path, bound_camera, walls, _device):
+        def predict_points(frame, pixels):
+            prediction = runtime.predict(frame)
+            return [runtime.point(prediction, pixel, bound_camera, walls=walls) for pixel in pixels]
+
+        runtime.open = lambda: None
+        runtime.close = lambda: None
+        runtime.can_attempt = lambda: True
+        runtime.status = dict
+        runtime.predict_points = predict_points
+        return runtime
+
+    monkeypatch.setattr(live_depth, "DepthWorker", worker)
     depth = live_depth.LiveDepth("fixture.json", **options)
     assert depth.prepare(calibration.camera_id, calibration)
     return depth

@@ -67,7 +67,7 @@ def assess_gate(gate_id, coverage):
             "coverage": mode, "cameras": cameras}
 
 
-def check_metric_depth(registry, camera_rows, entries):
+def check_metric_depth(registry, camera_rows, entries, device, walls):
     configs = dict(entries)
     if len(configs) != len(entries):
         raise ValueError("Specify only one metric-depth config per camera")
@@ -76,25 +76,38 @@ def check_metric_depth(registry, camera_rows, entries):
     if unknown:
         raise ValueError(f"Metric-depth configs name unknown cameras. {', '.join(unknown)}")
 
-    from backend.vision.metric_depth import MetricDepth
+    from backend.vision.depth_worker import DepthWorker, WorkerUnavailable
 
     results = []
     for camera_id, path in configs.items():
         calibration = registry.matching_calibration(camera_id, frame_sizes[camera_id])
-        depth = load_config(f"metric-depth config for {camera_id}", MetricDepth.from_file, Path(path), calibration)
-        load_config(f"metric-depth model probe for {camera_id}", depth.check_model)
+        worker = DepthWorker(Path(path), calibration, walls, device)
+        try:
+            worker.open()
+            depth = worker.status()
+        except (OSError, ValueError, WorkerUnavailable) as exc:
+            raise ValueError(f"Metric-depth model probe failed for {camera_id}. {exc}") from exc
+        finally:
+            worker.close()
         results.append({"camera_id": camera_id, "calibration_revision": calibration.revision,
-                        "model_sha256": depth.model_sha256, "status": "probed"})
+                        "frame_size": calibration.frame_size, "status": "probed", **depth})
     return results
 
 
-def check_setup(venue_path, registry_path, *, max_calibration_rmse_m, count_gates=(),
-                arrival_profile=None, physics_profile=None, metric_depth_configs=()):
+def check_setup(venue_path, registry_path=None, *, max_calibration_rmse_m, count_gates=(),
+                arrival_profile=None, physics_profile=None, metric_depth_configs=(),
+                calibration_path=None, metric_depth_device="auto"):
     if not isfinite(max_calibration_rmse_m) or max_calibration_rmse_m < 0:
         raise ValueError("Calibration RMSE limit must be finite and nonnegative")
 
     venue = load_config("venue layout", VenueLayout.load, venue_path)
-    registry = load_config("camera registry", CameraRegistry.load, registry_path, (venue.width, venue.height))
+    if (registry_path is None) == (calibration_path is None):
+        raise ValueError("Supply a camera registry or one camera calibration")
+    grid_size = (venue.width, venue.height)
+    if registry_path is None:
+        registry = load_config("camera calibration", CameraRegistry.load_single, calibration_path, grid_size)
+    else:
+        registry = load_config("camera registry", CameraRegistry.load, registry_path, grid_size)
     venue_gate_ids = [gate.gate_id for gate in venue.gates]
 
     arrivals = {"status": "not_configured", "gate_ids": []}
@@ -132,27 +145,32 @@ def check_setup(venue_path, registry_path, *, max_calibration_rmse_m, count_gate
         "physics_profile": {"status": physics},
     }
     if metric_depth_configs:
-        report["metric_depth"] = check_metric_depth(registry, summary["cameras"], metric_depth_configs)
+        report["metric_depth"] = check_metric_depth(registry, summary["cameras"], metric_depth_configs,
+                                                  metric_depth_device, venue.walls)
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--venue", type=Path, required=True, help="measured venue layout JSON")
-    parser.add_argument("--registry", type=Path, required=True, help="priority-ordered camera registry JSON")
+    cameras = parser.add_mutually_exclusive_group(required=True)
+    cameras.add_argument("--registry", type=Path, help="priority-ordered camera registry JSON")
+    cameras.add_argument("--calibration", type=Path, help="one measured camera calibration JSON")
     parser.add_argument("--max-calibration-rmse-m", type=float, required=True, help="agreed check point RMSE limit in metres")
     parser.add_argument("--count-gate", action="append", default=[], help="gate to check for counting, repeat for others")
     parser.add_argument("--arrival-profile", type=Path, help="optional CROWD_GATE_ARRIVALS JSON")
     parser.add_argument("--physics-profile", type=Path, help="optional CROWD_SFM_PROFILE JSON")
     parser.add_argument("--metric-depth", action="append", nargs=2, default=[], metavar=("CAMERA_ID", "CONFIG"),
                         help="load the pinned local metric-depth model for this camera, repeat for others")
+    parser.add_argument("--metric-depth-device", default="auto", help="model probe device (auto, cpu, cuda or cuda:N)")
     parser.add_argument("--out", type=Path, help="new report path, defaults to stdout")
     args = parser.parse_args()
 
     try:
         report = check_setup(args.venue, args.registry, max_calibration_rmse_m=args.max_calibration_rmse_m,
                              count_gates=args.count_gate, arrival_profile=args.arrival_profile,
-                             physics_profile=args.physics_profile, metric_depth_configs=args.metric_depth)
+                             physics_profile=args.physics_profile, metric_depth_configs=args.metric_depth,
+                             calibration_path=args.calibration, metric_depth_device=args.metric_depth_device)
         output = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.out is None:
             print(output, end="")

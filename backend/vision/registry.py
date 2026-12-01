@@ -20,11 +20,31 @@ def _read_object(path: Path, label: str) -> dict:
     return data
 
 
+def _load_calibration(path, grid_size):
+    data = _read_object(path, "camera calibration")
+    if (data.get("grid_width"), data.get("grid_height")) != grid_size:
+        raise ValueError(f"Camera calibration {path} grid dimensions must match the venue")
+    try:
+        calibration = CameraCalibration.from_data(data, grid_size)
+    except OverflowError as exc:
+        raise ValueError(f"Invalid camera calibration {path}: coordinate out of range") from exc
+    if calibration is None:
+        raise ValueError(f"Invalid camera calibration {path}: check the camera ID, frame size, measured points, and coverage polygon")
+    if len(calibration.camera_id) > 200:
+        raise ValueError(f"Camera ID in {path} must be at most 200 characters")
+    return calibration
+
+
 class CameraRegistry:
     """Calibrated cameras for a single venue grid, ordered by overlap priority."""
 
     def __init__(self, calibrations: dict[str, CameraCalibration]):
         self._calibrations = dict(calibrations)
+
+    @classmethod
+    def load_single(cls, path: str | Path, grid_size: tuple[int, int]) -> "CameraRegistry":
+        calibration = _load_calibration(Path(path), grid_size)
+        return cls({calibration.camera_id: calibration})
 
     @classmethod
     def load(cls, path: str | Path, grid_size: tuple[int, int]) -> "CameraRegistry":
@@ -37,19 +57,7 @@ class CameraRegistry:
 
         calibrations = {}
         for name in paths:
-            calibration_path = path.parent / name
-            calibration_data = _read_object(calibration_path, "camera calibration")
-            if (calibration_data.get("grid_width"), calibration_data.get("grid_height")) != grid_size:
-                raise ValueError(f"Camera calibration {calibration_path} grid dimensions must match the venue")
-            try:
-                calibration = CameraCalibration.from_data(calibration_data, grid_size)
-            except OverflowError as exc:
-                raise ValueError(f"Invalid camera calibration {calibration_path}: coordinate out of range") from exc
-            if calibration is None:
-                raise ValueError(f"Invalid camera calibration {calibration_path}: check the camera ID, "
-                                 "frame size, measured points, and coverage polygon")
-            if len(calibration.camera_id) > 200:
-                raise ValueError(f"Camera ID in {calibration_path} must be at most 200 characters")
+            calibration = _load_calibration(path.parent / name, grid_size)
             if calibration.camera_id in calibrations:
                 raise ValueError(f"Duplicate camera ID {calibration.camera_id!r} in registry {path}")
             calibrations[calibration.camera_id] = calibration

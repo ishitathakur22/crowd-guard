@@ -168,7 +168,7 @@ class ObservationPublisher:
 
 async def publish_camera(source, calibration_path, weights, server, token, *,
                          metric_depth_config=None, metric_depth_mode="compare", metric_depth_timeout=0.15,
-                         metric_depth_venue=None):
+                         metric_depth_venue=None, metric_depth_device="auto"):
     from backend.vision.pipeline import VisionPipeline
 
     if not weights.is_file():
@@ -199,7 +199,7 @@ async def publish_camera(source, calibration_path, weights, server, token, *,
         calibration_path=calibration_path, person_weights=weights, include_traffic=False,
         include_scene_descriptions=False,
         metric_depth_config=metric_depth_config, metric_depth_mode=metric_depth_mode,
-        metric_depth_timeout=metric_depth_timeout, metric_depth_walls=walls,
+        metric_depth_timeout=metric_depth_timeout, metric_depth_walls=walls, metric_depth_device=metric_depth_device,
     )
     publisher = None
     try:
@@ -238,6 +238,8 @@ async def publish_camera(source, calibration_path, weights, server, token, *,
         if pipeline.stream_status == "error":
             raise RuntimeError("The camera publisher stopped after a capture or delivery error")
     finally:
+        if metric_depth_config is not None:
+            await pipeline.close_metric_depth()
         if publisher is not None:
             publisher.close()
         pipeline.executor.shutdown()
@@ -253,6 +255,7 @@ def main():
     parser.add_argument("--metric-depth-mode", choices=("compare", "screen", "fuse"), default="compare")
     parser.add_argument("--metric-depth-timeout-sec", type=float, default=0.15, help="screen/fuse deadline (0.01–1 second)")
     parser.add_argument("--metric-depth-venue", type=Path, help="venue layout for depth projection, required in screen/fuse")
+    parser.add_argument("--metric-depth-device", default="auto", help="depth inference device (auto, cpu, cuda or cuda:N)")
     args = parser.parse_args()
     if args.metric_depth_config is None and (args.metric_depth_mode != "compare" or args.metric_depth_venue):
         parser.error("Metric-depth mode and venue settings require --metric-depth-config")
@@ -265,7 +268,8 @@ def main():
                                    metric_depth_config=args.metric_depth_config,
                                    metric_depth_mode=args.metric_depth_mode,
                                    metric_depth_timeout=args.metric_depth_timeout_sec,
-                                   metric_depth_venue=args.metric_depth_venue))
+                                   metric_depth_venue=args.metric_depth_venue,
+                                   metric_depth_device=args.metric_depth_device))
     except KeyboardInterrupt:
         print("Camera publisher stopped")
     except (OSError, ValueError, RuntimeError) as exc:

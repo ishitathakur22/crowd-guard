@@ -14,6 +14,8 @@ The optional timing loads the real CrowdGuard worker, generates a 640×480 blank
 
 Pass `--image` with a local person image or `--video` with a local clip to test for positive detections and persistent track IDs. Use `--device cpu` or `--device cuda:0` to compare worker latency on identical inputs. Select explicit CUDA for device acceptance checks even when the app defaults to CPU.
 
+Check `placement` in the report to see the effective app device alongside the diagnostic's selection. With `--device auto`, the check follows `CROWD_VISION_DEVICE` just as the dashboard does. For normal Windows CUDA detection, use `start.bat` with the CUDA environment. The `start-cpu.bat` launcher explicitly selects CPU for YOLO. SmolVLM2 uses the device recorded at setup. ByteTrack association and the simulation run on CPU. Check metric depth independently with the model and camera preflight. [Metric-depth preflight](pilot-setup-check.md)
+
 ### RTX 4060 laptop smoke test
 
 The same local YOLOv8n checkpoint processed 30 repetitions of the Ultralytics bus image per mode after one warmup frame. Both tracking runs retained IDs across consecutive frames. ByteTrack association ran on CPU in both runs. [Ultralytics sample](https://github.com/ultralytics/yolov8#usage)

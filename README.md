@@ -112,7 +112,7 @@ Setup verifies the published SHA-256 digests of the default YOLO checkpoints bef
 | Mode | Command | Host / Port | Notes |
 | :--- | :--- | :--- | :--- |
 | **Windows development** | `.\start.bat` | `127.0.0.1:8001` | Reloads on edits |
-| **Windows loopback** | `.\start-cpu.bat` | `127.0.0.1:8001` | Opens the dashboard. The installed PyTorch wheel controls accelerator availability. |
+| **Windows CPU detection** | `.\start-cpu.bat` | `127.0.0.1:8001` | Opens the dashboard and forces YOLO to use CPU. |
 | **macOS / Linux development** | `./start.sh` | `127.0.0.1:8001` | Reloads on edits |
 
 Open the dashboard in your browser at:
@@ -134,6 +134,7 @@ http://localhost:8001/static/index.html
 | `CROWDGUARD_LOG_SCENE_NOTES` | `0` | Set to `1` to save live SmolVLM2 notes in the local dashboard Activity log. [Scene notes](docs/pilot-scene-notes.md) |
 | `CROWDGUARD_METRIC_DEPTH_CONFIG` | Unset | Path to the optional local, calibration-bound ONNX configuration for a shadow-pilot camera. [Metric depth](docs/pilot-metric-depth.md) |
 | `CROWDGUARD_METRIC_DEPTH_MODE` | `compare` | Compare positions, screen off-floor detections, or fuse eligible depth positions. |
+| `CROWDGUARD_METRIC_DEPTH_DEVICE` | `auto` | Select the fastest working depth provider for the configured model, or require `cpu` or `cuda:N`. |
 | `CROWDGUARD_METRIC_DEPTH_TIMEOUT_SEC` | `0.15` | Inference deadline for screen or fuse, from 0.01 to 1 second. |
 | `CROWDGUARD_CALIBRATION_PATH` | `backend/data/vision_calibration.json` | Location of the local calibration file. Set an approved path outside the checkout for a venue pilot. |
 | `CROWDGUARD_CAMERA_REGISTRY` | Unset | Path to the priority-ordered calibrations for external multi-camera shadow mode. |

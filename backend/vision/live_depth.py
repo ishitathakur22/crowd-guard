@@ -3,8 +3,10 @@
 import asyncio
 from concurrent.futures import Future
 from math import hypot, isfinite
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic
+
+from .depth_worker import DepthWorker, WorkerUnavailable
 
 
 DEPTH_MODES = ("compare", "screen", "fuse")
@@ -34,16 +36,19 @@ def depth_timeout(value):
 class LiveDepth:
     """Keep one native inference in flight and never use a map on a different frame."""
 
-    def __init__(self, config=None, *, mode="compare", timeout=DEPTH_TIMEOUT_SEC, allowed=True, walls=()):
+    def __init__(self, config=None, *, mode="compare", timeout=DEPTH_TIMEOUT_SEC, allowed=True, walls=(), device="auto"):
         self.configured = config is not None
         self.mode = mode if mode in DEPTH_MODES else None
         self.timeout = None
         self._walls = frozenset(walls)
         self._config = config
+        self.requested_device = device
         self._setup_error = None
         self._state = "disabled"
         self._detail = None
         self._runtime = None
+        self._runtime_lock = Lock()
+        self._last_worker_status = {}
         self._job = None
         self._generation = 0
         self.reset()
@@ -68,14 +73,16 @@ class LiveDepth:
         self.invalidate_session()
         self._stats = dict.fromkeys(_COUNTERS, 0)
         self._shift_sum = 0.0
+        self._last_worker_status = {}
 
     @staticmethod
     def _binding(calibration):
         return (calibration.camera_id, calibration.frame_size, calibration.revision)
 
     def _matches(self, calibration):
-        return (calibration is not None and self._runtime is not None and self._binding(calibration) == (
-            self._runtime.camera_id, self._runtime.frame_size, self._runtime.calibration_revision,
+        runtime = self._runtime
+        return (calibration is not None and runtime is not None and self._binding(calibration) == (
+            runtime.camera_id, runtime.frame_size, runtime.calibration_revision,
         ))
 
     def prepare(self, camera_id, calibration):
@@ -88,18 +95,43 @@ class LiveDepth:
             self._state = "unavailable"
             self._detail = "Metric depth requires a measured calibration for this camera ID"
             return False
-        if not self._matches(calibration):
-            from .metric_depth import MetricDepth
-
-            try:
-                self._runtime = MetricDepth.from_file(self._config, calibration)
-            except (OSError, ValueError) as exc:
+        previous = None
+        with self._runtime_lock:
+            if not self._matches(calibration):
+                previous = self._runtime
+                self._runtime = DepthWorker(self._config, calibration, self._walls, self.requested_device)
+            runtime = self._runtime
+        if previous is not None:
+            previous.close()
+        try:
+            runtime.open()
+        except ValueError as exc:
+            if self._runtime is runtime:
+                self.close()
                 self._state = "unavailable"
                 self._detail = str(exc)[:300]
+            return False
+        except WorkerUnavailable as exc:
+            if self._runtime is not runtime:
                 return False
+            # A native startup stall should not block homography observations
+            # indefinitely. The same binding will be retried on a later sample.
+            self._state = "degraded"
+            self._detail = str(exc)
+            return True
+        if self._runtime is not runtime:
+            return False
         self._state = "ready"
         self._detail = None
         return True
+
+    def close(self):
+        self.invalidate_session()
+        with self._runtime_lock:
+            runtime, self._runtime = self._runtime, None
+        if runtime is not None:
+            runtime.close()
+            self._last_worker_status = runtime.status()
 
     def status(self, calibration, *, replay=False):
         state, detail = self._state, self._detail
@@ -108,6 +140,10 @@ class LiveDepth:
         elif self._runtime is not None and state != "unavailable" and not self._matches(calibration):
             state, detail = "unavailable", "Camera calibration no longer matches the metric-depth configuration"
         projected = self._stats["people_projected"]
+        runtime = self._runtime
+        worker = runtime.status() if runtime is not None else self._last_worker_status
+        if state == "ready" and worker.get("worker_retry_in_sec", 0) > 0:
+            state, detail = "degraded", "Waiting to restart the metric-depth worker"
         return {
             "configured": self.configured,
             "mode": self.mode if self.configured else None,
@@ -116,24 +152,23 @@ class LiveDepth:
             "interval_sec": DEPTH_INTERVAL_SEC if self.configured else None,
             "timeout_sec": self.timeout if self.mode != "compare" else None,
             "max_shift_m": MAX_DEPTH_SHIFT_M if self.configured else None,
+            "requested_device": self.requested_device if self.configured else None,
             "mean_projected_shift_m": round(self._shift_sum / projected, 4) if projected else None,
             **self._stats,
+            **worker,
         }
 
-    def _run(self, job, runtime, frame, calibration, people):
+    def _run(self, job, runtime, frame, people):
         try:
-            depth = runtime.predict(frame)
-            points = [runtime.point(depth, person["pixel"], calibration, walls=self._walls) for person in people]
+            points = runtime.predict_points(frame, [person["pixel"] for person in people])
         except Exception as exc:
             job.set_exception(exc)
         else:
             job.set_result(points)
 
-    def _start(self, frame, calibration, people):
+    def _start(self, frame, people):
         job = self._job = Future()
-        # A slow native model stays in flight until it exits. A daemon worker
-        # prevents that opt-in model from blocking camera stop or process exit.
-        Thread(target=self._run, args=(job, self._runtime, frame, calibration, people),
+        Thread(target=self._run, args=(job, self._runtime, frame, people),
                name="metric-depth", daemon=True).start()
         return asyncio.wrap_future(job)
 
@@ -150,11 +185,13 @@ class LiveDepth:
         if self._job is not None and not self._job.done():
             self._stats["frames_skipped_busy"] += 1
             return people
+        if not self._runtime.can_attempt():
+            return people
         self._next_attempt = now + DEPTH_INTERVAL_SEC
         self._stats["frames_attempted"] += 1
         generation = self._generation
         try:
-            future = self._start(frame, calibration, people)
+            future = self._start(frame, people)
         except RuntimeError:
             self._job = None
             self._record_failure("Metric-depth worker could not start", len(people))
@@ -172,9 +209,10 @@ class LiveDepth:
                 self._stats["frames_timed_out"] += 1
                 self._record_failure("Metric-depth inference exceeded its deadline", len(people))
             return people
-        except Exception:
+        except Exception as exc:
             if generation == self._generation:
-                self._record_failure("Metric-depth inference failed", len(people))
+                detail = str(exc) if isinstance(exc, WorkerUnavailable) else "Metric-depth inference failed"
+                self._record_failure(detail, len(people))
             return people
         return self._record_sample(calibration, people, points) if generation == self._generation else people
 
@@ -185,7 +223,8 @@ class LiveDepth:
         if generation != self._generation:
             return
         if error is not None:
-            self._record_failure("Metric-depth inference failed", len(people))
+            detail = str(error) if isinstance(error, WorkerUnavailable) else "Metric-depth inference failed"
+            self._record_failure(detail, len(people))
             return
         self._record_sample(calibration, people, future.result())
 

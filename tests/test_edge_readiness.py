@@ -121,6 +121,61 @@ def test_cuda_probe_uses_requested_visible_index():
     assert unavailable["status"] == "failed" and "visible CUDA device range" in unavailable["error"]
 
 
+@pytest.mark.parametrize("configured, requested, require_cuda, selected, probe_index", [
+    (" CPU ", "auto", False, "cpu", 0),
+    ("cpu", "auto", True, "cpu", 0),
+    ("cpu", "cuda:1", True, "cuda:1", 1),
+    ("cuda:1", "auto", True, "cuda:1", 1),
+    ("wrong", "cpu", False, "cpu", 0),
+])
+def test_edge_report_matches_application_placement_and_allows_explicit_override(
+        monkeypatch, tmp_path, configured, requested, require_cuda, selected, probe_index):
+    from backend.vision.model_manager import torch
+
+    monkeypatch.setenv("CROWD_VISION_DEVICE", configured)
+    monkeypatch.setenv("ENABLE_VISION", "yes")
+    monkeypatch.setenv("CROWDGUARD_CAMERA_REGISTRY", "fixture-registry.json")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(check_edge, "ROOT", tmp_path)
+    (tmp_path / "weights").mkdir()
+    (tmp_path / "weights" / ".live-vlm").write_text("cuda\n", encoding="ascii")
+    checkpoint = tmp_path / "weights" / "detector.pt"
+    checkpoint.write_bytes(b"fixture")
+    monkeypatch.setattr(check_edge, "inspect_packages", lambda: {})
+    monkeypatch.setattr(check_edge, "installed_version", lambda name: "fixture-version" if name == "onnxruntime-gpu" else None)
+    monkeypatch.setattr(check_edge, "inspect_python", lambda: {})
+    monkeypatch.setattr(check_edge, "inspect_nvidia", lambda: {})
+    monkeypatch.setattr(check_edge, "inspect_bytetrack", lambda: {"status": "ok"})
+
+    def tensor_probe(runtime, index):
+        assert runtime is torch and index == probe_index
+        return {"cpu": {"status": "ok"}, "cuda": {"status": "ok"}}
+
+    def measure(path, frames, mode, runtime, *, device, image, video):
+        assert path == checkpoint and frames == 2 and mode == "track" and runtime is torch
+        assert device == selected
+        return {"status": "ok", "device": device}
+
+    monkeypatch.setattr(check_edge, "inspect_torch", tensor_probe)
+    monkeypatch.setattr(check_edge, "measure_inference", measure)
+    report = check_edge.collect_report(checkpoint, "track", 2, device=requested, require_cuda=require_cuda)
+
+    placement = report["placement"]
+    assert placement["vision_profile"] == "external_publishers"
+    assert placement["application_yolo_device"] == (None if configured == "wrong" else configured.strip().lower())
+    assert placement["selected_test_device"] == selected
+    assert placement["cuda_tensor_status"] == "ok"
+    assert placement["bytetrack_association_device"] == placement["simulation_device"] == "cpu"
+    assert placement["smolvlm2"] == {"status": "configured", "configured_device": "cuda"}
+    assert placement["metric_depth"] == {"onnxruntime_gpu": "fixture-version", "onnxruntime_cpu": None}
+    if require_cuda and selected == "cpu":
+        assert report["inference"]["status"] == "skipped"
+        assert report["inference"]["reason"] == "The configured YOLO device is not CUDA"
+    else:
+        assert report["inference"] == {"status": "ok", "device": selected}
+
+
 def test_inference_uses_generated_frames_and_cuda_synchronization(monkeypatch):
     calls = []
 

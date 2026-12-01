@@ -156,6 +156,7 @@ elif ENABLE_VISION:
             metric_depth_config=os.environ.get("CROWDGUARD_METRIC_DEPTH_CONFIG") or None,
             metric_depth_mode=os.environ.get("CROWDGUARD_METRIC_DEPTH_MODE", "compare"),
             metric_depth_timeout=os.environ.get("CROWDGUARD_METRIC_DEPTH_TIMEOUT_SEC", "0.15"),
+            metric_depth_device=os.environ.get("CROWDGUARD_METRIC_DEPTH_DEVICE", "auto"),
             metric_depth_allowed=sim_engine.shadow_mode,
             metric_depth_walls=sim_engine.walls_cache,
         )
@@ -616,18 +617,24 @@ async def start_vision_pipeline(request: CameraStartRequest | None = None):
         vision_pipeline.set_source(0)
         vision_pipeline.prepare()
         camera_id = request.camera_id if request else "webcam:0"
-        if not await asyncio.to_thread(vision_pipeline.prepare_metric_depth, camera_id):
-            depth = vision_pipeline.metric_depth_status()
-            return {"status": "error", "detail": depth["detail"], "metric_depth": depth}
-        result = await asyncio.to_thread(vision_pipeline.initialize)
-        if not result["loaded"]:
-            return {"status": "error", "detail": result["unavailable"]["crowd"], **result}
-        cap = await vision_pipeline.open_capture(0)
-        if cap is None:
-            return {"status": "error", "detail": "Camera could not be opened", **result}
-        sim_engine.clear_observation()
-        vision_task = asyncio.create_task(vision_pipeline.run_capture(cap, "camera", camera_id))
-        return {"status": "started", "mode": "live", **result}
+        started = False
+        try:
+            if not await asyncio.to_thread(vision_pipeline.prepare_metric_depth, camera_id):
+                depth = vision_pipeline.metric_depth_status()
+                return {"status": "error", "detail": depth["detail"], "metric_depth": depth}
+            result = await asyncio.to_thread(vision_pipeline.initialize)
+            if not result["loaded"]:
+                return {"status": "error", "detail": result["unavailable"]["crowd"], **result}
+            cap = await vision_pipeline.open_capture(0)
+            if cap is None:
+                return {"status": "error", "detail": "Camera could not be opened", **result}
+            sim_engine.clear_observation()
+            vision_task = asyncio.create_task(vision_pipeline.run_capture(cap, "camera", camera_id))
+            started = True
+            return {"status": "started", "mode": "live", **result}
+        finally:
+            if not started:
+                await vision_pipeline.close_metric_depth()
 
 @app.post("/api/vision/stop")
 async def stop_vision_pipeline():

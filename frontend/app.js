@@ -1504,6 +1504,13 @@ function updateMetricDepthStatus(depth, captureSource) {
     const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
     const parts = ['Metric depth'];
     if (Object.hasOwn(modes, depth.mode)) parts.push(modes[depth.mode]);
+    if (depth.device === 'cpu') parts.push('CPU');
+    if (typeof depth.device === 'string' && /^cuda:\d+$/.test(depth.device)) {
+        parts.push(`GPU ${depth.device.split(':')[1]}`);
+    }
+    if (Number.isSafeInteger(depth.worker_restarts) && depth.worker_restarts > 0) {
+        parts.push(`${depth.worker_restarts} worker restarts`);
+    }
 
     const frames = count(depth.frames_sampled);
     if (depth.status !== 'ready' || frames === 0) {
