@@ -24,6 +24,18 @@
 
 The first security review and simulation optimization pass landed in `96f5b77`. Real-camera accuracy and throughput testing remain deferred to the field trial.
 
+### Pilot closeout checklist
+
+| Milestone | Status and evidence |
+| --- | --- |
+| Reproducible deployment and replay | Implemented. The simulation deployment check exercises HTTP readiness and WebSocket state. Exact replay geometry, time and warning scoring are covered by the regression suite. |
+| Measured observation pipeline | Implemented. Software checks cover calibration binding, partial coverage, overlap deduplication, handoffs, stale expiry, and worker recovery. The dashboard and status API report observation freshness and publisher depth health. |
+| Pilot operations | Implemented. Preflight, synthetic rehearsal, gate-arrival fitting, acceptance scoring, staff review, and retention inventory are available. The standalone loopback relay rehearsal verifies retry and acknowledgement. |
+| Optional depth and scene descriptions | Implemented. Depth has model and camera preflight, device selection, worker recovery, a local image sampler with input hashes, and paired floor-error scoring. Scene descriptions are available in the local dashboard and optional scene-note log. |
+| Hosted CPU pilot verification | The simulation job passed on `6b1e325`. The CPU pilot failed at the test step. A clean Debian run reproduced missing native OpenCV libraries. With those installed, the local Linux selection passed. The workflow now provisions the libraries and records test identities, with hosted confirmation pending. [Hosted workflow](https://github.com/ishitathakur22/crowd-guard/actions/runs/46806642796) |
+| Forecast and physics quality | Field evidence needed. Compare against persistence on held-out venue footage with independently annotated congestion events. A broader motion dataset is needed to validate the experimental physics fit outside its measured scenes. |
+| Venue activation | Venue inputs and approval needed. Obtain the measured floor plan, approved footage, independent counts and labels, privacy and retention agreement, authorized alert receiver, and operator procedures. Measure real-camera accuracy, handoffs and sustained performance during the field trial. |
+
 ### Phase 2 public benchmark and replay
 
 - The pilot preflight validates the camera geometry, independent calibration check points, clip dimensions and input timelines. The runner checks clip and calibration provenance, uses detector frames available by each forecast cut, and compares the forecast with persistence where spatial annotations support it.
@@ -91,6 +103,6 @@ The validation and deployment owners can establish the baseline immediately. The
 | A permitted 10–30-minute fixed-camera clip, manual headcounts at three or more timestamps, and timestamped directional gate counts | A single-camera replay and rate estimates for the observed time window. Evaluating forecast horizons also needs independent future observations at those horizons. |
 | Privacy and retention constraints, the pilot operator and agreed thresholds for positioning, counts, forecast skill, warning quality and latency | Processing of actual venue footage and an interpretable decision on readiness. |
 
-## First implementation milestone
+## First implementation milestone completed
 
-Restore the exact hotspot geometry in forecast and reliability replay, align local-density breach scoring, and add a regression test proving that the evaluated map and cut equal the recorded ones. Then publish a corrected baseline beside the historical results. This work is immediately actionable and gives the physics and fusion changes a trustworthy comparison.
+The replay tools restore recorded hotspot geometry and cut times, and warning scoring uses the same local-density definition as the forecaster. The benchmark history records the corrected baseline alongside the historical results. [Corrected replay baseline](benchmarks/README.md#corrected-replay-baseline)

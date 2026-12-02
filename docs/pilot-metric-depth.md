@@ -74,6 +74,12 @@ In `study/depth-points.jsonl`, set `depth_m` to the distance along the camera's 
 {"pixel":[40,28],"reference_grid":[4,3.2],"depth_m":null}
 ```
 
+To generate the same format with the pinned depth model, write the held-out input rows to a JSONL file with only `pixel` and `reference_grid`. Use an image in the exact calibrated pixel orientation and dimensions. The sampler preserves each marked reference, reads the depth from that pixel and records the hashes of the image, reference file, calibration and model. Unusable depth is emitted as `null`.
+
+```powershell
+python scripts/sample_metric_depth.py --image study/held-out.png --references study/depth-reference.jsonl --calibration study/camera-calibration.json --depth-config study/north-depth.json --out study/depth-points.jsonl
+```
+
 ```powershell
 New-Item -ItemType Directory -Path reports -Force
 python scripts/eval_metric_depth.py --venue study/venue.json --calibration study/camera-calibration.json --camera-model study/metric-camera.json --samples study/depth-points.jsonl --floor-tolerance-m 0.25 --out reports/metric-depth.json

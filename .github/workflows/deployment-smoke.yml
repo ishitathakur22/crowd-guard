@@ -51,11 +51,14 @@ jobs:
           python-version: '3.12.16'
       - name: Install and verify CPU edge test dependencies
         run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0t64 libxcb1
           python -m venv .venv-pilot
           .venv-pilot/bin/python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu \
             torch==2.13.0+cpu torchvision==0.28.0+cpu
           .venv-pilot/bin/python -m pip install --only-binary=:all: -r requirements.txt pytest==9.2.0 httpx==0.29.0
           .venv-pilot/bin/python -m pip check
+          .venv-pilot/bin/python -c 'import cv2, torch; assert torch.version.cuda is None; print(cv2.__version__, torch.__version__)'
       - name: Exercise synthetic camera, depth, and advisory paths
         run: |
           .venv-pilot/bin/python -m pytest -q --junitxml=.venv-pilot/results.xml \
@@ -64,10 +67,41 @@ jobs:
             tests/test_publish_camera.py tests/test_live_metric_depth.py tests/test_metric_depth.py \
             tests/test_depth_worker.py tests/test_relay_live_advisories.py tests/test_smoke_pilot.py \
             tests/test_check_pilot_setup.py tests/test_edge_readiness.py tests/test_check_pilot_retention.py \
-            tests/test_summarize_pilot_evidence.py
+            tests/test_summarize_pilot_evidence.py tests/test_sample_metric_depth.py tests/test_smoke_advisory_relay.py
           .venv-pilot/bin/python - <<'PY'
           from xml.etree import ElementTree
 
           if ElementTree.parse('.venv-pilot/results.xml').findall('.//skipped'):
               raise SystemExit('The CPU pilot job requires every selected test to run.')
+          PY
+      - name: Summarize pilot test results
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          from xml.etree import ElementTree
+
+          report = Path('.venv-pilot/results.xml')
+          summary = Path(os.environ['GITHUB_STEP_SUMMARY'])
+          with summary.open('a', encoding='utf-8') as stream:
+              stream.write('### Synthetic edge pilot\n\n')
+              if not report.is_file():
+                  stream.write('No test report was produced. Check the setup and test steps.\n')
+              else:
+                  cases = ElementTree.parse(report).findall('.//testcase')
+                  issues = []
+                  for case in cases:
+                      for result in ('failure', 'error', 'skipped'):
+                          if case.find(result) is not None:
+                              label = f"{case.get('classname', '')}.{case.get('name', '')}"
+                              label = re.sub(r'[^A-Za-z0-9_.-]', '_', label)[:200]
+                              issues.append((result, label))
+                              break
+                  stream.write(f'{len(cases) - len(issues)} passed, {len(issues)} failed, errored or skipped.\n')
+                  for result, label in issues[:20]:
+                      print(f'::error title=CPU pilot test::{result}: {label}')
+                      stream.write(f'\n- {result} `{label}`')
+                  stream.write('\n')
           PY

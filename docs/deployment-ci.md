@@ -7,3 +7,5 @@ Review the job log for dependency, startup, or dashboard transport failures befo
 The **Synthetic edge pilot** job installs the CPU edge environment on Ubuntu and checks calibrated observation ingestion, camera registry, overlap and handoff, replay and publishers, depth projection and worker recovery, the advisory relay, and the preflight, retention, and evidence tools. The loopback shadow-pilot rehearsal also verifies that expired observations clear and gate actuation stays blocked. Every selected test must run. The job uses generated fixtures, tiny ONNX graphs, and in-process or loopback transports. [Synthetic rehearsal](pilot-rehearsal.md)
 
 Use the workflow's pilot commands to reproduce the selected regressions from a CPU edge environment. Collect real-camera accuracy and sustained throughput separately during the venue trial. [Edge pilot runbook](edge-pilot.md#review-and-recovery)
+
+The Linux job installs the native GL, GLib, and XCB libraries required to import the pinned OpenCV wheel. It verifies the OpenCV import and CPU Torch build before pytest. The job summary lists failing or skipped test identities when pytest produces a report.

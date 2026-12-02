@@ -29,6 +29,16 @@ New-Item -ItemType Directory -Force reports | Out-Null
 python scripts/relay_live_advisories.py --health-report reports/live-advisory-health.json
 ```
 
+### Rehearse delivery on loopback
+
+Run a generated dashboard feed and temporary receiver using the same relay command used for a shadow pilot.
+
+```powershell
+python scripts/smoke_advisory_relay.py
+```
+
+The receiver deliberately returns HTTP 503 on the first request. The check verifies that the retry sends the same payload and idempotency key, then confirms the delivery and retry counts in a temporary health report. The rehearsal binds both servers to loopback and supplies its own receiver URL.
+
 ## Relay recorded shadow advisories
 
 Use the relay to review and optionally forward the first appearance of each forecast advisory in a completed shadow-pilot event recording. Record periodic dashboard updates so the relay can establish the start of an advisory episode from consecutive snapshots with the same camera coverage. Use `--max-event-gap-sec` to set the largest gap treated as continuous. [Pilot event recording](pilot-event-recording.md)
