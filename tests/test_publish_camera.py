@@ -204,7 +204,8 @@ def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch, c
             return True
 
         def metric_depth_status(self):
-            return {"status": "ready", "mode": "fuse"}
+            return {"status": "ready", "mode": "fuse", "device": "cuda:0", "worker_restarts": 1,
+                    "detail": "private://input", "model_sha256": "private model fingerprint"}
 
         def prepare(self):
             pass
@@ -232,13 +233,21 @@ def test_publisher_enables_only_measured_person_capture(tmp_path, monkeypatch, c
     assert state.shutdown
     assert [request.method for request in transport.requests] == ["POST", "DELETE"]
     diagnostics = capsys.readouterr().err.splitlines()
+    payload = json.loads(transport.requests[0].data)
     if with_depth:
         assert state.prepared_camera == CALIBRATION.camera_id
         assert state.options["metric_depth_config"] == options["metric_depth_config"]
         assert state.options["metric_depth_mode"] == "fuse"
         assert state.options["metric_depth_timeout"] == 0.5
         assert state.options["metric_depth_walls"] == ((4, 3),)
-        assert [json.loads(line) for line in diagnostics] == [{"metric_depth": {"status": "ready", "mode": "fuse"}}] * 2
+        assert payload["metric_depth"] == {
+            "status": "ready", "mode": "fuse", "device": "cuda:0", "frames_sampled": 0, "frames_timed_out": 0,
+            "worker_restarts": 1, "worker_recoveries": 0, "worker_timeouts": 0, "worker_failures": 0,
+            "worker_retry_in_sec": 0.0,
+        }
+        assert "private" not in json.dumps(payload)
+        assert len(diagnostics) == 2
     else:
         assert state.prepared_camera is None
+        assert "metric_depth" not in payload
         assert not diagnostics

@@ -7,6 +7,8 @@ from math import isfinite
 
 import numpy as np
 
+from .publisher_health import PublisherDepthHealth
+
 
 @dataclass(frozen=True)
 class ObservationPerson:
@@ -28,6 +30,7 @@ class ObservationFrame:
     calibration_revision: str | None = None
     coverage: tuple[tuple[float, float], ...] | None = None
     capture_monotonic: float | None = None
+    metric_depth: PublisherDepthHealth | None = None
 
     def __post_init__(self):
         if self.source not in {"camera", "replay"}:

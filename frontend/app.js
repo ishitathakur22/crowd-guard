@@ -175,9 +175,37 @@ function updateObservationUI(observation) {
         state.textContent = Number.isFinite(camera.age_sec) && ['fresh', 'stale'].includes(camera.status)
             ? `${stateLabel} · ${camera.age_sec.toFixed(1)} s` : stateLabel;
         row.append(name, state);
+        if (camera.status === 'fresh' && camera.metric_depth) {
+            const depth = document.createElement('small');
+            depth.className = 'camera-depth-status';
+            depth.textContent = publisherDepthSummary(camera.metric_depth);
+            row.append(depth);
+        }
         return row;
     }));
     displayedObservationStatus = status;
+}
+
+function metricDepthDeviceLabel(device) {
+    if (device === 'cpu') return 'CPU';
+    return typeof device === 'string' && /^cuda:\d+$/.test(device) ? `GPU ${device.split(':')[1]}` : '';
+}
+
+function publisherDepthSummary(depth) {
+    const modes = { compare: 'Compare', screen: 'Screen', fuse: 'Fuse' };
+    const states = { pending: 'Starting', ready: 'Ready', degraded: 'Using homography', unavailable: 'Unavailable' };
+    const device = metricDepthDeviceLabel(depth.device);
+    const summary = ['Depth'];
+    if (Object.hasOwn(modes, depth.mode)) summary.push(modes[depth.mode]);
+    if (device) summary.push(device);
+    if (Object.hasOwn(states, depth.status)) summary.push(states[depth.status]);
+    if (Number.isSafeInteger(depth.worker_restarts) && depth.worker_restarts > 0) {
+        summary.push(`${depth.worker_restarts} ${depth.worker_restarts === 1 ? 'restart' : 'restarts'}`);
+    }
+    if (Number.isFinite(depth.worker_retry_in_sec) && depth.worker_retry_in_sec > 0) {
+        summary.push(`retry in ${depth.worker_retry_in_sec.toFixed(1)} s`);
+    }
+    return summary.join(' · ');
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1504,10 +1532,8 @@ function updateMetricDepthStatus(depth, captureSource) {
     const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
     const parts = ['Metric depth'];
     if (Object.hasOwn(modes, depth.mode)) parts.push(modes[depth.mode]);
-    if (depth.device === 'cpu') parts.push('CPU');
-    if (typeof depth.device === 'string' && /^cuda:\d+$/.test(depth.device)) {
-        parts.push(`GPU ${depth.device.split(':')[1]}`);
-    }
+    const device = metricDepthDeviceLabel(depth.device);
+    if (device) parts.push(device);
     if (Number.isSafeInteger(depth.worker_restarts) && depth.worker_restarts > 0) {
         parts.push(`${depth.worker_restarts} worker restarts`);
     }

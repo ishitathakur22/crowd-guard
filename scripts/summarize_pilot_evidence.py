@@ -5,6 +5,12 @@ from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.check_pilot_retention import CATEGORIES as RETENTION_CATEGORIES, STATES as RETENTION_STATES, timestamp, utc_text
 
 
 DECISION_STATUSES = {"pass": "passed", "fail": "failed", "insufficient_data": "insufficient_data"}
@@ -16,6 +22,8 @@ STAFF_COUNTS = ("event_snapshots", "staff_samples", "paired_samples", "distinct_
 ADVISORY_OUTCOMES = {"confirmed_onset", "verified_clear_in_window", "repeat_for_onset", "unverified"}
 HANDOFF_COUNTS = ("reference_handoffs", "retained_ids", "identity_switches", "missed_handoffs")
 OBSERVATION_STATES = {"fresh", "stale", "unavailable", "uncalibrated", "simulation"}
+RELAY_COUNTS = ("previewed", "delivered", "retried", "dropped", "delivery_errors", "dashboard_errors")
+RELAY_FLAGS = ("eligible_feed", "delivery_in_flight", "shutdown_incomplete")
 
 
 def choice(row, field, allowed):
@@ -152,18 +160,69 @@ def summarize_metric_depth(report):
     return {"status": status, **sample_counts, **comparison}
 
 
-def summarize_file(path, summarize):
+def summarize_relay_health(report):
+    mode = choice(report, "mode", {"preview", "send"})
+    relay_status = choice(report, "relay_status", {"running", "stopped", "error", "interrupted"})
+    dashboard_status = choice(report, "dashboard_status", {"connecting", "connected", "reconnecting", "disconnected"})
+    updated_at = report.get("updated_at_unix_sec")
+    if type(updated_at) not in (int, float) or not 0 <= updated_at < float("inf"):
+        raise ValueError("Expected a finite nonnegative relay update timestamp")
+    flags = {flag: report.get(flag) for flag in RELAY_FLAGS}
+    if any(type(value) is not bool for value in flags.values()):
+        raise ValueError("Expected boolean relay health flags")
+    incomplete = flags["shutdown_incomplete"] or (flags["delivery_in_flight"] and relay_status != "running")
+    return {
+        "status": "incomplete" if incomplete else relay_status,
+        "relay_status": relay_status,
+        "mode": mode,
+        "dashboard_status": dashboard_status,
+        "updated_at_unix_sec": updated_at,
+        **flags,
+        **counts(report, RELAY_COUNTS),
+    }
+
+
+def summarize_retention(report):
+    status = choice(report, "status", {"clear", "review_needed"})
+    totals = counts(report.get("totals"), RETENTION_STATES)
+    categories = report.get("categories")
+    if not isinstance(categories, dict) or not categories or categories.keys() - RETENTION_CATEGORIES:
+        raise ValueError("Expected recognized retention categories")
+    categories = {name: counts(row, ("retention_days", *RETENTION_STATES)) for name, row in categories.items()}
+    if any(sum(row[state] for row in categories.values()) != totals[state] for state in RETENTION_STATES):
+        raise ValueError("Retention totals must match the category counts")
+
+    unlisted = report.get("unlisted_categories")
+    expected = {name for name, row in categories.items() if not any(row[state] for state in RETENTION_STATES)}
+    if (not isinstance(unlisted, list) or any(not isinstance(name, str) for name in unlisted)
+            or len(unlisted) != len(expected) or set(unlisted) != expected):
+        raise ValueError("Unlisted retention categories must match the empty categories")
+    review_needed = bool(unlisted) or any(totals[state] for state in ("due_soon", "expired", "missing"))
+    if (status == "review_needed") != review_needed:
+        raise ValueError("Retention status must match inventory review counts")
+    return {
+        "status": status,
+        "as_of_utc": utc_text(timestamp(report.get("as_of_utc"), "Retention report time")),
+        **counts(report, ("due_within_days",)),
+        "totals": totals,
+        "categories": categories,
+        "unlisted_categories": unlisted,
+    }
+
+
+def summarize_file(path, summarize, version_field="format_version"):
     if path is None:
         return {"status": "missing"}
     payload = path.read_bytes()
     report = json.loads(payload.decode("utf-8-sig"))
-    if not isinstance(report, dict) or type(report.get("format_version")) is not int or report["format_version"] != 1:
+    if not isinstance(report, dict) or type(report.get(version_field)) is not int or report[version_field] != 1:
         raise ValueError("Expected a version 1 pilot report")
     return {**summarize(report), "sha256": sha256(payload).hexdigest()}
 
 
 def summarize_evidence(*, rehearsal=None, preflight=None, replay_acceptance=None, staff_review=None, advisory_review=None,
-                       coverage_review=None, handoff_acceptance=None, metric_depth_review=None):
+                       coverage_review=None, handoff_acceptance=None, metric_depth_review=None, relay_health=None,
+                       retention_review=None):
     sources = {
         "synthetic_rehearsal": (rehearsal, summarize_rehearsal),
         "setup_preflight": (preflight, summarize_preflight),
@@ -177,10 +236,14 @@ def summarize_evidence(*, rehearsal=None, preflight=None, replay_acceptance=None
         sources["handoff_acceptance"] = (handoff_acceptance, summarize_handoff_acceptance)
     if metric_depth_review is not None:
         sources["metric_depth_review"] = (metric_depth_review, summarize_metric_depth)
+    if relay_health is not None:
+        sources["relay_health"] = (relay_health, summarize_relay_health, "schema_version")
+    if retention_review is not None:
+        sources["retention_review"] = (retention_review, summarize_retention)
     evidence = {}
-    for name, (path, summarize) in sources.items():
+    for name, source in sources.items():
         try:
-            evidence[name] = summarize_file(path, summarize)
+            evidence[name] = summarize_file(*source)
         except (OSError, ValueError) as exc:
             raise ValueError(f"Could not index {name}. {exc}") from exc
     return {
@@ -200,13 +263,16 @@ def main():
     parser.add_argument("--coverage-review", type=Path, help="JSON from summarize_pilot_coverage.py")
     parser.add_argument("--handoff-acceptance", type=Path, help="JSON from check_handoff_report.py")
     parser.add_argument("--metric-depth-review", type=Path, help="paired floor position JSON from eval_metric_depth.py")
+    parser.add_argument("--relay-health", type=Path, help="JSON health report from relay_live_advisories.py")
+    parser.add_argument("--retention-review", type=Path, help="JSON report from check_pilot_retention.py")
     parser.add_argument("--out", type=Path, help="new JSON file (default: stdout)")
     args = parser.parse_args()
     try:
         summary = summarize_evidence(rehearsal=args.rehearsal, preflight=args.preflight,
                                      replay_acceptance=args.replay_acceptance, staff_review=args.staff_review,
                                      advisory_review=args.advisory_review, coverage_review=args.coverage_review,
-                                     handoff_acceptance=args.handoff_acceptance, metric_depth_review=args.metric_depth_review)
+                                     handoff_acceptance=args.handoff_acceptance, metric_depth_review=args.metric_depth_review,
+                                     relay_health=args.relay_health, retention_review=args.retention_review)
         document = json.dumps(summary, indent=2, allow_nan=False) + "\n"
         if args.out is None:
             print(document, end="")

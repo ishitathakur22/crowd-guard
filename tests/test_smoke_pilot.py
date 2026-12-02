@@ -24,7 +24,7 @@ def test_synthetic_pilot_cli_uses_its_own_venue_and_writes_a_new_report(tmp_path
     assert report == {
         "format_version": 1, "source": "synthetic", "status": "passed", "checks": [
             "shadow_actuation_blocked", "overlap_deduplicated", "venue_track_retained",
-            "stale_observation_cleared", "fresh_coverage_restored",
+            "stale_observation_cleared", "fresh_coverage_restored", "publisher_depth_health_session_bound",
         ],
     }
 

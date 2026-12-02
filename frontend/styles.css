@@ -1435,8 +1435,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
     overflow-wrap: anywhere;
 }
 
-.observation-cameras li[data-status="fresh"] span:last-child {
+.observation-cameras li[data-status="fresh"] > span:nth-child(2) {
     color: var(--accent-cyan);
+}
+
+.observation-cameras .camera-depth-status {
+    grid-column: 1 / -1;
+    color: var(--text-secondary);
+    font-size: 0.67rem;
+    margin-top: -4px;
 }
 
 #vision-status[data-observation-status="fresh"] {

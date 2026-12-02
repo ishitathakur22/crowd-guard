@@ -672,15 +672,18 @@ class SimulationEngine:
             frame = observation.frame if observation else None
             state = self._observation_status(frame, observation.coverage if observation else None,
                                              bool(observation and observation.available), now)
-            cameras.append({
+            camera = {
                 "camera_id": camera_id, "owned_cells": None,
                 **{field: state[field] for field in (
                     "status", "session_id", "sequence", "captured_at", "calibration_revision",
                     "age_sec", "observed_count", "fallback_reason",
                 )},
-            })
+            }
             if state["status"] == "fresh":
+                if frame.metric_depth is not None:
+                    camera["metric_depth"] = frame.metric_depth.model_dump()
                 active.append(observation)
+            cameras.append(camera)
         aggregate = self._observation_status(None, None, False, now)
         aggregate.update(
             source="camera", source_id="multi-camera", sequence=sequence, cameras=cameras,

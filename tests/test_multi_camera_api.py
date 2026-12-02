@@ -64,14 +64,19 @@ def test_external_cameras_share_coverage_and_disconnect_independently(tmp_path, 
                            for index, x in enumerate(xs)],
         }
 
-    north = payload("north", [5.1, 2.5])
+    depth = {"mode": "compare", "device": "cuda:0", "status": "degraded", "worker_restarts": 2,
+             "worker_timeouts": 1, "worker_retry_in_sec": 0.5}
+    north = {**payload("north", [5.1, 2.5]), "metric_depth": depth}
     south = payload("south", [5.3, 8.5])
     assert publisher.post("/ingest/vision", json=north).status_code == 401
     assert publisher.post("/ingest/vision", json={**south, "camera_id": "unknown"}, headers=headers).status_code == 409
     assert publisher.post("/ingest/vision", json={**south, "calibration_revision": "old"}, headers=headers).status_code == 409
+    assert publisher.post("/ingest/vision", json={**south, "metric_depth": {**depth, "detail": "private/path"}},
+                          headers=headers).status_code == 422
     assert publisher.post("/ingest/vision", json=south, headers=headers).status_code == 200
     assert publisher.post("/ingest/vision", json=north, headers=headers).status_code == 200
-    assert publisher.post("/ingest/vision", json=north, headers=headers).status_code == 409
+    conflicting_duplicate = {**north, "metric_depth": {**depth, "device": "cpu"}}
+    assert publisher.post("/ingest/vision", json=conflicting_duplicate, headers=headers).status_code == 409
 
     engine.update()
     state = local.get("/api/state").json()
@@ -81,6 +86,15 @@ def test_external_cameras_share_coverage_and_disconnect_independently(tmp_path, 
     assert sorted(person["x"] for person in state["real_agents"]) == [2.5, 5.1, 8.5]
     assert len({person["id"] for person in state["real_agents"]}) == 3
     assert state["forecast_source"] == "observed"
+    assert observation["cameras"][0]["metric_depth"] == {"frames_sampled": 0, "frames_timed_out": 0,
+                                                           "worker_recoveries": 0, "worker_failures": 0, **depth}
+    assert "metric_depth" not in observation["cameras"][1]
+    status = local.get("/api/vision/status").json()
+    assert status["cameras"][0]["observation"]["metric_depth"]["device"] == "cuda:0"
+    with monkeypatch.context() as expired:
+        expired.setattr(engine, "_observation_max_age", 0.000001)
+        stale = local.get("/api/vision/status").json()["cameras"][0]["observation"]
+        assert stale["status"] == "stale" and "metric_depth" not in stale
     shared_track = next(person["track_id"] for person in state["real_agents"] if person["x"] == 5.1)
 
     disconnect = "/ingest/vision/same%2Ftest-session"
@@ -92,4 +106,12 @@ def test_external_cameras_share_coverage_and_disconnect_independently(tmp_path, 
     assert observation["active_camera_count"] == 1 and observation["observed_count"] == 2
     assert observation["coverage"][2] == [False] * 4 + [True] * 6
     assert next(person["track_id"] for person in state["real_agents"] if person["x"] == 5.3) == shared_track
+    assert all("metric_depth" not in camera for camera in observation["cameras"])
     assert publisher.post("/ingest/vision", json={**north, "sequence": 2}, headers=headers).status_code == 409
+
+    replacement = {**payload("north", [2.5]), "session_id": "new-session"}
+    assert publisher.post("/ingest/vision", json=replacement, headers=headers).status_code == 200
+    engine.update()
+    replacement_status = local.get("/api/vision/status").json()["cameras"][0]["observation"]
+    assert replacement_status["session_id"] == "http:new-session"
+    assert replacement_status["status"] == "fresh" and "metric_depth" not in replacement_status

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -6,6 +7,7 @@ import sys
 
 import pytest
 
+from scripts.check_pilot_retention import check_retention
 from scripts.summarize_pilot_evidence import summarize_evidence
 
 
@@ -136,6 +138,80 @@ def test_index_rejects_inconsistent_metric_depth_sample_counts(tmp_path, paired)
     path = write_report(tmp_path / "depth.json", metric_depth_report(paired))
     with pytest.raises(ValueError, match="Inconsistent metric-depth sample counts"):
         summarize_evidence(metric_depth_review=path)
+
+
+def relay_report(**changes):
+    return {
+        "schema_version": 1, "updated_at_unix_sec": 1780000000.0,
+        "mode": "send", "relay_status": "stopped", "dashboard_status": "disconnected",
+        "eligible_feed": False, "previewed": 0, "delivered": 2, "retried": 1, "dropped": 1,
+        "delivery_errors": 1, "dashboard_errors": 0, "delivery_in_flight": True, "shutdown_incomplete": True,
+        **changes,
+    }
+
+
+def test_index_distinguishes_relay_modes_and_incomplete_delivery(tmp_path):
+    send = write_report(tmp_path / "send.json", relay_report(webhook_url="https://private.invalid/token",
+                                                           local_path="private/path"))
+    preview = write_report(tmp_path / "preview.json", relay_report(
+        mode="preview", relay_status="running", dashboard_status="connected", eligible_feed=True, previewed=3,
+        delivered=0, retried=0, dropped=0, delivery_errors=0, delivery_in_flight=False, shutdown_incomplete=False))
+
+    evidence = summarize_evidence(relay_health=send)
+    item = evidence["evidence"]["relay_health"]
+    assert item["mode"] == "send" and item["status"] == "incomplete" and item["relay_status"] == "stopped"
+    assert item["delivery_in_flight"] is True and item["shutdown_incomplete"] is True
+    assert item["retried"] == 1 and item["delivered"] == 2
+    assert item["sha256"] == sha256(send.read_bytes()).hexdigest()
+    assert evidence["counts_by_status"]["incomplete"] == 1
+    assert "private" not in json.dumps(evidence)
+
+    item = summarize_evidence(relay_health=preview)["evidence"]["relay_health"]
+    assert item["mode"] == "preview" and item["status"] == "running" and item["previewed"] == 3
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"schema_version": True}, "version 1"),
+    ({"mode": "email"}, "recognized mode"),
+    ({"eligible_feed": 0}, "boolean relay health flags"),
+    ({"dropped": -1}, "nonnegative count"),
+])
+def test_index_rejects_invalid_relay_health(tmp_path, changes, message):
+    path = write_report(tmp_path / "relay.json", relay_report(**changes))
+    with pytest.raises(ValueError, match=message):
+        summarize_evidence(relay_health=path)
+
+
+def test_index_uses_retention_checker_schema_and_omits_artifact_details(tmp_path):
+    (tmp_path / "private-footage.mp4").touch()
+    preflight = {
+        "format_version": 1, "retention_days": {"footage": 10, "logs": 7, "reports": 5},
+        "artifacts": [
+            {"category": "footage", "path": "private-footage.mp4", "retention_started_at": "2026-11-05T00:00:00Z"},
+            {"category": "logs", "path": "private-missing.log", "retention_started_at": "2026-11-30T00:00:00Z"},
+        ],
+    }
+    report = check_retention(tmp_path, preflight, as_of=datetime(2026, 12, 2, tzinfo=timezone.utc), due_within_days=7)
+    report["artifacts"][0]["path"] = "private/path"
+    retention = write_report(tmp_path / "retention.json", report)
+    relay = write_report(tmp_path / "relay.json", relay_report())
+
+    result = subprocess.run([sys.executable, str(SCRIPT), "--retention-review", str(retention), "--relay-health", str(relay)],
+                            capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    assert summary["counts_by_status"] == {"missing": 5, "incomplete": 1, "review_needed": 1}
+    item = summary["evidence"]["retention_review"]
+    assert item["status"] == "review_needed" and item["as_of_utc"] == "2026-12-02T00:00:00Z"
+    assert item["totals"] == {"retained": 0, "due_soon": 0, "expired": 1, "missing": 1}
+    assert item["categories"]["footage"]["expired"] == 1 and item["unlisted_categories"] == ["reports"]
+    assert item["sha256"] == sha256(retention.read_bytes()).hexdigest()
+    assert "artifacts" not in item and "private" not in result.stdout
+
+    report["totals"]["missing"] = 0
+    write_report(retention, report)
+    with pytest.raises(ValueError, match="totals must match the category counts"):
+        summarize_evidence(retention_review=retention)
 
 
 @pytest.mark.parametrize(("changes", "message"), [

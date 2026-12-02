@@ -19,6 +19,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from backend.publisher_health import PublisherDepthHealth
+
 DEFAULT_WEIGHTS = ROOT / "weights" / "yolov8n.pt"
 REQUEST_TIMEOUT_SEC = 5
 LIVE_RETRY_START_SEC = 0.5
@@ -111,16 +113,12 @@ class ObservationPublisher:
         if not isinstance(body, dict) or body.get("status") != status:
             raise RuntimeError(f"Observation server did not accept {method}. Check its vision configuration.")
 
-    def publish(self, frame):
+    def publish(self, frame, *, metric_depth=None):
         calibration = self.calibration
         if (frame.source != "camera" or frame.camera_id != calibration.camera_id
                 or frame.calibration_revision != calibration.revision):
             raise ValueError("Published observations must match the configured camera and calibration")
-        if self.active_session is not None and self.active_session != frame.session_id:
-            self.disconnect(self.active_session)
-        # A request may have reached the server even when its reply was lost.
-        self.active_session = frame.session_id
-        self._request("POST", self.url, "success", {
+        payload = {
             "camera_id": calibration.camera_id,
             "session_id": frame.session_id,
             "sequence": frame.sequence,
@@ -128,14 +126,21 @@ class ObservationPublisher:
             "frame_size": calibration.frame_size,
             "calibration_revision": calibration.revision,
             "detections": [asdict(person) for person in frame.people],
-        })
+        }
+        if metric_depth is not None:
+            payload["metric_depth"] = PublisherDepthHealth.model_validate(metric_depth).model_dump()
+        if self.active_session is not None and self.active_session != frame.session_id:
+            self.disconnect(self.active_session)
+        # A request may have reached the server even when its reply was lost.
+        self.active_session = frame.session_id
+        self._request("POST", self.url, "success", payload)
 
-    def publish_live(self, frame):
+    def publish_live(self, frame, *, metric_depth=None):
         """Resume on a newer capture after temporary network or server failures."""
         if monotonic() < self._retry_after:
             return
         try:
-            self.publish(frame)
+            self.publish(frame, metric_depth=metric_depth)
         except TransientDeliveryError as exc:
             if not self._retry_delay:
                 logger.warning("Camera delivery interrupted. Will retry with a fresh observation. %s", exc)
@@ -215,10 +220,11 @@ async def publish_camera(source, calibration_path, weights, server, token, *,
 
             def publish_with_depth_status(frame):
                 nonlocal next_depth_status
-                publisher.publish_live(frame)
+                status = pipeline.metric_depth_status()
+                publisher.publish_live(frame, metric_depth=PublisherDepthHealth.from_capture_status(status))
                 now = monotonic()
                 if now >= next_depth_status:
-                    print(json.dumps({"metric_depth": pipeline.metric_depth_status()}), file=sys.stderr, flush=True)
+                    print(json.dumps({"metric_depth": status}), file=sys.stderr, flush=True)
                     next_depth_status = now + DEPTH_STATUS_INTERVAL_SEC
 
             pipeline.on_observation = publish_with_depth_status

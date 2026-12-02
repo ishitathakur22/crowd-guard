@@ -128,12 +128,12 @@ def exercise(port, token, registry):
         with north.opener.open(request, timeout=WAIT_SEC) as response:
             return json.load(response)
 
-    def publish(publisher, session, sequence, captured_at, *people):
+    def publish(publisher, session, sequence, captured_at, *people, metric_depth=None):
         camera = publisher.calibration
         publisher.publish(ObservationFrame(
             "camera", camera.camera_id, session, sequence, captured_at, monotonic(), people,
             calibration_revision=camera.revision, coverage=camera.coverage,
-        ))
+        ), metric_depth=metric_depth)
 
     with ExitStack() as stack:
         stack.callback(north.close)
@@ -147,7 +147,10 @@ def exercise(port, token, registry):
         check_controls(ws, api, initial)
 
         captured_at = time()
-        publish(north, "north-first", 0, captured_at, ObservationPerson(5.1, 2.5, 7, 0.99))
+        depth = {"mode": "compare", "status": "ready", "device": "cuda:0", "frames_sampled": 4,
+                 "frames_timed_out": 0, "worker_restarts": 1, "worker_recoveries": 1, "worker_timeouts": 1,
+                 "worker_failures": 1, "worker_retry_in_sec": 0.0}
+        publish(north, "north-first", 0, captured_at, ObservationPerson(5.1, 2.5, 7, 0.99), metric_depth=depth)
         publish(south, "south-first", 0, captured_at, ObservationPerson(5.3, 2.5, 88, 0.99))
         overlap = read_state(ws, 2, "fresh")
         require(overlap["observation"]["observed_count"] == 1 and len(overlap["real_agents"]) == 1,
@@ -155,6 +158,11 @@ def exercise(port, token, registry):
         original = overlap["real_agents"][0]
         require(original["camera_id"] == "north" and original["camera_track_id"] == 7 and original["track_id"],
                 "The highest-priority view did not supply a venue track")
+        live_cameras = {item["camera_id"]: item for item in overlap["observation"]["cameras"]}
+        require(live_cameras["north"].get("metric_depth") == depth and live_cameras["south"].get("metric_depth") is None,
+                "Publisher depth health was missing or attached to the wrong dashboard camera")
+        http_cameras = {item["camera_id"]: item["observation"] for item in api("/api/vision/status")["cameras"]}
+        require(http_cameras["north"].get("metric_depth") == depth, "HTTP status disagrees with publisher depth health")
 
         north.close()
         publish(south, "south-first", 1, time(), ObservationPerson(5.3, 2.5, 88, 0.99))
@@ -164,6 +172,8 @@ def exercise(port, token, registry):
         tracked = handoff["real_agents"][0]
         require(tracked["camera_id"] == "south" and tracked["camera_track_id"] == 88
                 and tracked["track_id"] == original["track_id"], "The handoff changed the venue track ID")
+        require(all(item.get("metric_depth") is None for item in handoff["observation"]["cameras"]),
+                "Publisher depth health persisted after disconnect")
 
         stale = read_state(ws, 0, "stale")
         require(stale["observation"]["coverage"] is None and not stale["real_agents"]
@@ -223,7 +233,7 @@ def main():
             with args.out.open("x", encoding="utf-8") as report:
                 json.dump({"format_version": 1, "source": "synthetic", "status": "passed", "checks": [
                     "shadow_actuation_blocked", "overlap_deduplicated", "venue_track_retained",
-                    "stale_observation_cleared", "fresh_coverage_restored",
+                    "stale_observation_cleared", "fresh_coverage_restored", "publisher_depth_health_session_bound",
                 ]}, report, indent=2)
                 report.write("\n")
     except (ImportError, KeyError, OSError, RuntimeError, ValueError, WebSocketException) as exc:

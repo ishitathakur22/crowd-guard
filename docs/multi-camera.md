@@ -23,6 +23,8 @@ $env:CROWDGUARD_CAMERA_REGISTRY = 'C:\pilot\cameras.json'
 
 Registry mode enables shadow mode and runs without loading detector weights on the server. Open `/static/index.html` from the server's machine. The Observation panel displays camera status and the combined measured floor coverage. `/api/vision/status` includes each configured camera's calibration revision, age, covered cells it owns, and people counted in those cells.
 
+Publishers with metric depth enabled send the mode, selected device, and recovery counters with their observations. The dashboard shows a depth summary on each reporting camera's row. The API exposes the counters at `cameras[].observation.metric_depth`. The server ties depth health to the accepted camera session and removes it when that observation expires or disconnects. [Publisher depth configuration](pilot-metric-depth.md)
+
 Check the registry geometry before starting the publishers. The command and `/api/vision/calibration` report covered and uncovered walkable cells, plus overlap or shared edges for each pair of views. Gaps in coverage describe the grid and guide where to place test crossings.
 
 The `gates` list shows which cameras cover each counting line and the floor half a metre to either side. `union_covers_crossing` is true when the combined views cover all sampled points. An empty `cameras_covering_crossing` list with a covered union identifies a crossing that depends on a handoff. Confirm its count against independent tallies during the pilot.

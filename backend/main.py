@@ -17,6 +17,7 @@ from threading import Thread
 from urllib.parse import urlsplit
 from .models import CellType, GateAction
 from .observations import ObservationFrame, ObservationPerson
+from .publisher_health import PublisherDepthHealth
 
 logger = logging.getLogger("CFO")
 from .simulation import SimulationEngine, TICK_DURATION_SEC
@@ -530,6 +531,7 @@ class VisionIngestionPayload(BaseModel):
     frame_size: tuple[int, int]
     calibration_revision: str = Field(min_length=1, max_length=200)
     detections: List[VisionBoundingBox] = Field(max_length=10000)
+    metric_depth: PublisherDepthHealth | None = None
 
 @app.post("/ingest/vision", max_body_size=INGEST_BODY_LIMIT)
 async def ingest_vision_data(payload: VisionIngestionPayload):
@@ -554,6 +556,7 @@ async def ingest_vision_data(payload: VisionIngestionPayload):
             people=tuple(ObservationPerson(det.x, det.y, det.track_id, det.confidence)
                          for det in payload.detections),
             calibration_revision=calibration.revision, coverage=calibration.coverage,
+            metric_depth=payload.metric_depth,
         )
         ingest = sim_engine.ingest_multi_observation if camera_registry is not None else sim_engine.ingest_observation
         if not ingest(frame):

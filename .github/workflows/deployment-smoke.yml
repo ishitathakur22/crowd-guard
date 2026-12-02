@@ -29,3 +29,45 @@ jobs:
           .venv-deploy/bin/python -m pip check
       - name: Verify simulation startup and dashboard transport
         run: .venv-deploy/bin/python scripts/smoke_deploy.py
+
+  pilot:
+    name: Synthetic edge pilot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      CROWD_VISION_DEVICE: cpu
+      YOLO_AUTOINSTALL: 'False'
+      YOLO_OFFLINE: 'True'
+      HF_HUB_OFFLINE: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.16'
+      - name: Install and verify CPU edge test dependencies
+        run: |
+          python -m venv .venv-pilot
+          .venv-pilot/bin/python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.13.0+cpu torchvision==0.28.0+cpu
+          .venv-pilot/bin/python -m pip install --only-binary=:all: -r requirements.txt pytest==9.2.0 httpx==0.29.0
+          .venv-pilot/bin/python -m pip check
+      - name: Exercise synthetic camera, depth, and advisory paths
+        run: |
+          .venv-pilot/bin/python -m pytest -q --junitxml=.venv-pilot/results.xml \
+            tests/test_camera_ingestion.py tests/test_camera_registry.py tests/test_observation_fusion.py \
+            tests/test_multi_camera_fusion.py tests/test_multi_camera_api.py tests/test_replay_cameras.py \
+            tests/test_publish_camera.py tests/test_live_metric_depth.py tests/test_metric_depth.py \
+            tests/test_depth_worker.py tests/test_relay_live_advisories.py tests/test_smoke_pilot.py \
+            tests/test_check_pilot_setup.py tests/test_edge_readiness.py tests/test_check_pilot_retention.py \
+            tests/test_summarize_pilot_evidence.py
+          .venv-pilot/bin/python - <<'PY'
+          from xml.etree import ElementTree
+
+          if ElementTree.parse('.venv-pilot/results.xml').findall('.//skipped'):
+              raise SystemExit('The CPU pilot job requires every selected test to run.')
+          PY
