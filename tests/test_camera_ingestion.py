@@ -278,10 +278,12 @@ def test_boxes_are_read_from_named_yolo_fields():
     assert results[0]["center"] == [5, 14]
 
 
-def test_missing_tracker_reports_preflight_error_without_opening_camera(camera, monkeypatch):
+def test_missing_tracker_reports_preflight_error_without_opening_camera(camera, monkeypatch, tmp_path):
     from backend.vision import models
 
     pipeline, _ = camera
+    # A custom path keeps this tracker check independent of the local pinned checkpoint.
+    monkeypatch.setattr(pipeline.workers["crowd"], "model_path", str(tmp_path / "fixture.pt"))
     pipeline.workers = {"crowd": pipeline.workers["crowd"]}
     monkeypatch.setattr(main, "vision_pipeline", pipeline)
     monkeypatch.setattr(main, "vision_task", None)
