@@ -690,6 +690,7 @@ function draw() {
     if (layers.paths && !observation.shadow_mode) drawPathLayer();
     if (layers.agents) drawAgents(coverage);
     drawObservationLayer(ctx, coverage, CELL_SIZE, layers.agents);
+    if (layers.paths || layers.agents) drawPilotModelLayer();
     if (layers.labels && !expiredObservation) drawLabelsLayer();
     if (!observation.shadow_mode) drawSignageOverlay();
 
@@ -1485,15 +1486,14 @@ if (btnClearFiles) {
 
 const btnScanVideo = document.getElementById('btn-scan-video');
 const videoPathInput = document.getElementById('video-path-input');
+function chosenVideoPaths() {
+    const input = videoPathInput?.value.trim() || '';
+    return [...new Set([...selectedVideoPaths, ...input.split(',').map(p => p.trim()).filter(Boolean)])];
+}
+
 if (btnScanVideo) {
     btnScanVideo.addEventListener('click', async () => {
-        let allPaths = [...selectedVideoPaths];
-        if (videoPathInput && videoPathInput.value.trim()) {
-            const manual = videoPathInput.value.trim().split(',').map(p => p.trim()).filter(Boolean);
-            manual.forEach(p => {
-                if (!allPaths.includes(p)) allPaths.push(p);
-            });
-        }
+        const allPaths = chosenVideoPaths();
 
         if (allPaths.length === 0) {
             alert('Please select video files or folders first.');
@@ -1506,6 +1506,111 @@ if (btnScanVideo) {
             ['scanning'], 'Replay started. Waiting for a calibrated frame.');
         btnScanVideo.disabled = false;
     });
+}
+
+const pilotControls = document.getElementById('pilot-model-controls');
+const pilotSelection = document.getElementById('pilot-model-selection');
+const pilotTasks = { detection: 'Detection', forecast: 'Movement', condition: 'Crowd conditions' };
+const pilotRoute = '/api/vision/pilot-models';
+let pilotVersions = [];
+let pilotView = null;
+let pilotReplaySeen = '';
+
+async function refreshPilotModels() {
+    if (!pilotControls) return;
+    try {
+        const response = await fetch(pilotRoute);
+        if (!response.ok) return;
+        const registry = await response.json();
+        pilotControls.hidden = false;
+        const digest = pilotSelection.value;
+        pilotVersions = registry.versions;
+        pilotSelection.replaceChildren();
+        for (const version of pilotVersions) {
+            const status = version.active ? ' · active' : version.replay ? ' · replayed' : '';
+            const option = new Option(`${pilotTasks[version.task]} · ${version.version}${status}`, version.digest);
+            pilotSelection.add(option);
+        }
+        if (pilotVersions.some(version => version.digest === digest)) pilotSelection.value = digest;
+    } catch (error) {
+        console.error('Pilot model registry unavailable', error);
+    }
+}
+
+document.getElementById('pilot-model-refresh')?.addEventListener('click', refreshPilotModels);
+document.getElementById('pilot-model-replay')?.addEventListener('click', async () => {
+    const model = pilotVersions.find(version => version.digest === pilotSelection.value);
+    const paths = chosenVideoPaths();
+    if (!model || paths.length !== 1) {
+        visionCommandStatus.textContent = 'Select one model version and one recording.';
+        return;
+    }
+    pilotReplaySeen = '';
+    await runVisionCommand('/api/vision/scan-video',
+        captureOptions({ paths, pilot_versions: { [model.task]: model.version } }),
+        ['scanning'], 'Replaying the selected model…');
+});
+for (const action of ['activate', 'rollback']) {
+    document.getElementById(`pilot-model-${action}`)?.addEventListener('click', async () => {
+        const model = pilotVersions.find(version => version.digest === pilotSelection.value);
+        if (!model) return;
+        const payload = action === 'activate'
+            ? { task: model.task, version: model.version, digest: model.digest }
+            : { task: model.task };
+        await runVisionCommand(`${pilotRoute}/${action}`, captureOptions(payload), ['selected'],
+            action === 'activate' ? 'Pilot model activated.' : 'Previous pilot model restored.');
+        await refreshPilotModels();
+    });
+}
+refreshPilotModels();
+
+function drawPilotModelLayer() {
+    if (!pilotView) return;
+    ctx.save();
+    if (layers.paths) {
+        ctx.strokeStyle = '#48bdd1';
+        ctx.lineWidth = 1.5;
+        for (const path of pilotView.paths) {
+            ctx.beginPath();
+            path.points.forEach(([x, y], index) => {
+                if (index === 0) ctx.moveTo(x * CELL_SIZE, y * CELL_SIZE);
+                else ctx.lineTo(x * CELL_SIZE, y * CELL_SIZE);
+            });
+            ctx.stroke();
+        }
+    }
+    if (layers.agents && pilotView.source === 'replay') {
+        ctx.fillStyle = '#48bdd1';
+        for (const person of pilotView.people) {
+            ctx.beginPath();
+            ctx.arc(person.x * CELL_SIZE, person.y * CELL_SIZE, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+    ctx.restore();
+}
+
+function updatePilotModelOutput(data) {
+    pilotView = data.pilot_models || null;
+    const output = document.getElementById('pilot-model-output');
+    if (output) {
+        output.hidden = !pilotView;
+        const models = Object.entries(pilotView?.models || {})
+            .map(([task, model]) => `${pilotTasks[task]} ${model.version}`);
+        const formatTime = value => pilotView.source === 'replay'
+            ? `${value.toFixed(1)} s` : new Date(value * 1000).toLocaleTimeString();
+        const conditions = (pilotView?.conditions || []).flatMap(item =>
+            item.labels.map(label => `${item.zone_id || 'Whole view'} · ${label.replaceAll('_', ' ')} (${formatTime(item.start_sec)}–${formatTime(item.end_sec)})`));
+        if (pilotView?.detection_count != null) models.push(`${pilotView.detection_count} detected`);
+        output.textContent = [...models, ...conditions].join(' | ');
+    }
+    const replay = data.pilot_replay;
+    const key = replay ? JSON.stringify(replay) : '';
+    if (key && key !== pilotReplaySeen) {
+        pilotReplaySeen = key;
+        visionCommandStatus.textContent = replay.status === 'completed' ? 'Model replay verified.' : replay.detail;
+        if (replay.status === 'completed') refreshPilotModels();
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1559,6 +1664,7 @@ function updateMetricDepthStatus(depth, captureSource) {
 
 function updateVisionDashboard(data) {
     if (!data) return;
+    updatePilotModelOutput(data);
 
     const fpsEl = document.getElementById('vision-fps');
     const latencyEl = document.getElementById('vision-latency');

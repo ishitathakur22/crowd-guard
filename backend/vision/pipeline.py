@@ -96,6 +96,7 @@ class VisionPipeline:
                 str(WEIGHTS_DIR / "yolov8s.pt"), "traffic", classes=[2, 3, 5, 7],
             )
         self.executor = ThreadPoolExecutor(max_workers=len(self.workers))
+        self.pilot_runtime = None
         self.on_observation = None
         self.on_observation_lost = None
         self.on_vision_update = None
@@ -120,7 +121,7 @@ class VisionPipeline:
         """Load only the detection workers. Narrative models are optional."""
         with self._init_lock:
             loaded, unavailable = [], {}
-            for name, worker in self.workers.items():
+            for name, worker in self._selected_workers().items():
                 if worker.loaded or worker.load():
                     loaded.append(name)
                 else:
@@ -131,6 +132,11 @@ class VisionPipeline:
                 "unavailable": unavailable,
                 "device": model_manager.device,
             }
+
+    def _selected_workers(self):
+        if self.pilot_runtime is not None and self.pilot_runtime.detector is not None:
+            return {**self.workers, "crowd": self.pilot_runtime.detector}
+        return self.workers
 
     def load_calibration(self):
         try:
@@ -286,6 +292,7 @@ class VisionPipeline:
                     "stream_status": status, "mode": self.mode, "fps": 0,
                     "frame": self.frame_count, "total_frames": self.total_frames,
                     "vlm_analysis": None,
+                    "pilot_models": self.pilot_runtime.latest if status == "ended" and self.pilot_runtime else None,
                 })
 
     def _schedule_scene_description(self, frame, observation):
@@ -358,6 +365,10 @@ class VisionPipeline:
 
         try:
             native_fps = 30
+            runtime = self.pilot_runtime
+            workers = self._selected_workers()
+            if runtime is not None:
+                runtime.reset()
             if source == "replay":
                 total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
                 if isfinite(total_frames) and total_frames > 0:
@@ -365,7 +376,7 @@ class VisionPipeline:
                 reported_fps = cap.get(cv2.CAP_PROP_FPS)
                 if 0 < reported_fps < 1000:
                     native_fps = reported_fps
-            self.workers["crowd"].reset_tracking()
+            workers["crowd"].reset_tracking()
             self._status("connecting")
             while not self._stop_requested.is_set():
                 if isinstance(cap, LiveCapture):
@@ -395,7 +406,9 @@ class VisionPipeline:
                         self._reconnect_successes += 1
                         fps_started, fps_frames = time.monotonic(), 0
                         session_id = uuid4().hex
-                        self.workers["crowd"].reset_tracking()
+                        workers["crowd"].reset_tracking()
+                        if runtime is not None:
+                            runtime.reset_window()
                     continue
 
                 if source == "replay":
@@ -430,10 +443,14 @@ class VisionPipeline:
                 if require_calibration and calibration is None:
                     raise ValueError(f"Capture {camera_id} at {size} has no matching calibration")
                 mapping = self._calibration_epoch, size
+                if runtime is not None and previous_mapping != mapping:
+                    runtime.validate_source(camera_id, size, calibration is not None)
                 if previous_mapping is not None and previous_mapping != mapping:
                     self._status("connecting", session_id)
                     session_id = uuid4().hex
-                    self.workers["crowd"].reset_tracking()
+                    workers["crowd"].reset_tracking()
+                    if runtime is not None:
+                        runtime.reset_window()
                 previous_mapping = mapping
 
                 self.frame_count += 1
@@ -441,7 +458,7 @@ class VisionPipeline:
                 loop = asyncio.get_running_loop()
                 results = await asyncio.gather(*(
                     loop.run_in_executor(self.executor, worker.predict, frame)
-                    for worker in self.workers.values()
+                    for worker in workers.values()
                 ))
                 if self._stop_requested.is_set():
                     break
@@ -477,6 +494,12 @@ class VisionPipeline:
                     people=people, calibration_revision=calibration.revision if calibration else None,
                     coverage=calibration.coverage if calibration else None,
                 )
+                pilot_result = None
+                if runtime is not None:
+                    pilot_result = await loop.run_in_executor(self.executor, runtime.predict, frame, observation)
+                    if self._stop_requested.is_set():
+                        break
+                    now = time.monotonic()
                 self._processed_frames += 1
                 self._latest_capture_monotonic = capture_monotonic
                 latency_ms = max(0.0, (now - capture_monotonic) * 1000)
@@ -489,14 +512,14 @@ class VisionPipeline:
                 self._status("streaming")
                 self._schedule_scene_description(frame, observation)
                 if self.on_vision_update is not None:
-                    counts = {name: len(detections) for name, detections in zip(self.workers, results)}
+                    counts = {name: len(detections) for name, detections in zip(workers, results)}
                     self.on_vision_update({
                         "stream_status": "streaming", "mode": self.mode,
                         "fps": self.fps, "latency_ms": round(latency_ms, 1),
                         "frame": self.frame_count, "total_frames": self.total_frames,
                         "detections": counts, "total_detections": sum(counts.values()),
                         "model_manager": model_manager.get_status(),
-                        "vlm_analysis": self.last_vlm_analysis,
+                        "vlm_analysis": self.last_vlm_analysis, "pilot_models": pilot_result,
                     })
 
         except Exception:

@@ -62,7 +62,8 @@ jobs:
       - name: Exercise synthetic camera, depth, and advisory paths
         run: |
           .venv-pilot/bin/python -m pytest -q --junitxml=.venv-pilot/results.xml \
-            tests/test_camera_ingestion.py tests/test_camera_registry.py tests/test_observation_fusion.py \
+              tests/test_camera_ingestion.py tests/test_camera_registry.py tests/test_observation_fusion.py \
+              tests/test_pilot_models.py \
             tests/test_multi_camera_fusion.py tests/test_multi_camera_api.py tests/test_replay_cameras.py \
             tests/test_publish_camera.py tests/test_live_metric_depth.py tests/test_metric_depth.py \
             tests/test_depth_worker.py tests/test_relay_live_advisories.py tests/test_smoke_pilot.py \

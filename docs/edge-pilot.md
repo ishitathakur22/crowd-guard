@@ -94,6 +94,52 @@ python scripts/export_vision.py mot --images MOT-sequence/img1 --out tracks.txt
 
 The observations command exports media timestamps and calibrated person positions for `scripts/eval_venue.py`. The MOT command exports bounding boxes, confidences and IDs for scoring against a fully annotated sequence. Record precision, recall, MOTA, IDF1 and per-frame latency for the default checkpoint. If those metrics miss the trial's targets, evaluate a larger local checkpoint on the same sequences via `--weights` and record the device and model versions. [Detection and tracking evaluation guide](vision-evaluation.md)
 
+## Review trained models on recorded video
+
+For the embedded pilot, set `CROWDGUARD_PILOT_MODELS` to a local directory such as
+`runs/pilot-models`. Copy each export's `manifest.json` and `.pt` weights into a
+child directory named exactly as the manifest's `version` value. Keep the
+directory and its contents local. Use YOLO checkpoints from a trusted training
+run.
+
+The registry accepts Ultralytics YOLO detectors with class 0 for pedestrians,
+the trainer's trajectory MLP with metre coordinates, and MC3-18 sequence
+classifiers for queueing, congestion, and opposing flows. Trajectory replay
+needs the same camera ID, frame size, and floor calibration as the recording.
+Use a recording with enough tracked movement to build the model's history.
+
+Condition recognition can report on the entire view. To include named zones,
+set `CROWDGUARD_PILOT_ZONES` to a JSON file with camera IDs at the top level.
+Each camera entry supplies `frame_size` and a `zones` object mapping zone names
+to image polygons in source pixels. Use the same bounds and camera view as
+the clip labels.
+
+```json
+{
+  "west": {
+    "frame_size": [1280, 720],
+    "zones": {
+      "Gate A": [[100, 100], [450, 100], [450, 530], [100, 530]]
+    }
+  }
+}
+```
+
+1. In **Vision Capture**, select a held-out recording, enter its calibration
+   camera ID, and select the export in **Pilot models**. Click **Replay**.
+2. Review the model version, paths on the venue map, and condition labels in
+   the capture panel. A completed replay records the exact bundle digest and
+   recording digest. Incomplete replays cannot unlock activation.
+3. With capture stopped, select **Activate** to use the reviewed version.
+   CrowdGuard verifies the weights and loads the candidate before saving the
+   selection. The selection persists in `pilot-state.json`.
+4. After stopping capture, select **Roll back** for the task to restore the
+   previous version. The first rollback for any task returns to the built-in
+   pilot behavior.
+
+Use replay data to verify the release flow. Measure accuracy and throughput
+with live cameras during the final site check.
+
 ## Review and recovery
 
 Record shadow advisories, coverage changes and camera fallback from the local dashboard and align them with staff notes. [Pilot event recording](pilot-event-recording.md)

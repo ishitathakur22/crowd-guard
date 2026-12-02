@@ -183,6 +183,18 @@
 
                 <p class="panel-detail" id="vision-command-status" role="status"></p>
                 <p class="panel-detail" id="vision-scene-description" hidden></p>
+                <fieldset id="pilot-model-controls" hidden>
+                    <legend>Pilot models</legend>
+                    <label for="pilot-model-selection">Version</label>
+                    <select id="pilot-model-selection"></select>
+                    <div class="actions">
+                        <button type="button" class="btn" id="pilot-model-refresh">Refresh</button>
+                        <button type="button" class="btn" id="pilot-model-replay">Replay</button>
+                        <button type="button" class="btn" id="pilot-model-activate">Activate</button>
+                        <button type="button" class="btn" id="pilot-model-rollback">Roll back</button>
+                    </div>
+                </fieldset>
+                <p class="panel-detail" id="pilot-model-output" hidden></p>
                 <p class="panel-detail" id="vision-depth-status" hidden></p>
                 <dl class="capture-health" id="vision-capture-health" hidden>
                     <dt>Last processed frame</dt><dd id="vision-frame-age">—</dd>

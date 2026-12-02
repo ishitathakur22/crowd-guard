@@ -7,6 +7,7 @@ from typing import Annotated, List, Literal, Optional
 import asyncio
 from contextlib import asynccontextmanager
 import hmac
+from hashlib import file_digest
 from ipaddress import ip_address
 import time
 import os
@@ -17,6 +18,7 @@ from threading import Thread
 from urllib.parse import urlsplit
 from .models import CellType, GateAction
 from .observations import ObservationFrame, ObservationPerson
+from .pilot_models import MODEL_FAMILIES, PilotModels
 from .publisher_health import PublisherDepthHealth
 
 logger = logging.getLogger("CFO")
@@ -40,10 +42,13 @@ MAX_SCAN_FILES = 1_000
 ENABLE_VISION_ENV = os.environ.get("ENABLE_VISION", "1").strip().lower()
 ENABLE_VISION = ENABLE_VISION_ENV not in ("0", "false", "no")
 CAMERA_REGISTRY_PATH = os.environ.get("CROWDGUARD_CAMERA_REGISTRY") if ENABLE_VISION else None
+PILOT_MODELS_PATH = os.environ.get("CROWDGUARD_PILOT_MODELS") if ENABLE_VISION else None
+PILOT_ZONES_PATH = os.environ.get("CROWDGUARD_PILOT_ZONES") if PILOT_MODELS_PATH else None
 PILOT_MODE = (
     os.environ.get("CROWDGUARD_PILOT", "").strip().lower() in ("1", "true", "yes")
     or bool(os.environ.get("CROWD_VENUE_LAYOUT"))
     or bool(CAMERA_REGISTRY_PATH)
+    or bool(PILOT_MODELS_PATH)
 )
 VISION_TOKEN = os.environ.get("CROWDGUARD_VISION_TOKEN")
 LOG_SCENE_NOTES = os.environ.get("CROWDGUARD_LOG_SCENE_NOTES", "").strip().lower() in ("1", "true", "yes")
@@ -139,6 +144,8 @@ camera_registry = None
 latest_vision_update = {}
 vision_lock = asyncio.Lock()
 vision_task = None
+pilot_models = PilotModels(PILOT_MODELS_PATH) if PILOT_MODELS_PATH else None
+_pilot_active_loaded = False
 file_picker_thread: Thread | None = None
 
 if CAMERA_REGISTRY_PATH:
@@ -607,6 +614,105 @@ async def _stop_capture():
     return True
 
 
+def _require_pilot_models():
+    _require_local_vision()
+    if pilot_models is None or vision_pipeline is None or not ENABLE_VISION:
+        raise HTTPException(status_code=404, detail="The local pilot model registry is disabled")
+
+
+def _pilot_runtime(exports):
+    if not exports:
+        return None
+    from .vision.pilot import PilotRuntime, read_zones
+
+    return PilotRuntime(exports, read_zones(PILOT_ZONES_PATH))
+
+
+async def _load_active_pilot():
+    global _pilot_active_loaded
+    if pilot_models is None or _pilot_active_loaded:
+        return
+    try:
+        state = await asyncio.to_thread(pilot_models.state)
+        exports = await asyncio.to_thread(pilot_models.load_selection, state["active"])
+        vision_pipeline.pilot_runtime = await asyncio.to_thread(_pilot_runtime, exports)
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        logger.warning("Active pilot models unavailable: %s", exc)
+        raise HTTPException(status_code=409, detail="Check the active pilot bundle or restore the previous version") from exc
+    _pilot_active_loaded = True
+
+
+@app.get("/api/vision/pilot-models")
+async def list_pilot_models():
+    _require_pilot_models()
+    try:
+        state = await asyncio.to_thread(pilot_models.state)
+        versions = await asyncio.to_thread(pilot_models.list_versions, state)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=409, detail="The pilot registry state could not be read") from exc
+    return {"active": state["active"], "previous": state["previous"], "versions": versions}
+
+
+class PilotModelSelection(BaseModel):
+    task: Literal["detection", "forecast", "condition"]
+    version: str = Field(min_length=1, max_length=80)
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class PilotModelRollback(BaseModel):
+    task: Literal["detection", "forecast", "condition"]
+
+
+async def _change_pilot_model(task, reference=None):
+    global _pilot_active_loaded, latest_vision_update
+    _require_pilot_models()
+    async with vision_lock:
+        if vision_task is not None and not vision_task.done():
+            raise HTTPException(status_code=409, detail="Stop the capture or replay before changing models")
+        runtime = None
+        try:
+            state = await asyncio.to_thread(pilot_models.state)
+            if reference is None:
+                if task not in state["previous"]:
+                    raise ValueError("No previous working version for that task")
+                reference = state["previous"][task]
+            elif reference["digest"] not in state["replayed"]:
+                raise ValueError("Replay the exact model version before activating it")
+            current = state["active"].get(task)
+            if current == reference:
+                await _load_active_pilot()
+                return {"status": "selected", "active": state["active"], "previous": state["previous"]}
+            state["previous"][task] = current
+            if reference is not None:
+                state["active"][task] = reference
+            else:
+                state["active"].pop(task, None)
+            exports = await asyncio.to_thread(pilot_models.load_selection, state["active"])
+            runtime = await asyncio.to_thread(_pilot_runtime, exports)
+            await asyncio.to_thread(pilot_models.write_state, state)
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            if runtime is not None:
+                runtime.close()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        previous = vision_pipeline.pilot_runtime
+        vision_pipeline.pilot_runtime = runtime
+        _pilot_active_loaded = True
+        latest_vision_update = {"stream_status": "idle", "fps": 0}
+        if previous is not None:
+            previous.close()
+    return {"status": "selected", "active": state["active"], "previous": state["previous"]}
+
+
+@app.post("/api/vision/pilot-models/activate")
+async def activate_pilot_model(request: PilotModelSelection):
+    return await _change_pilot_model(request.task, {"version": request.version, "digest": request.digest})
+
+
+@app.post("/api/vision/pilot-models/rollback")
+async def rollback_pilot_model(request: PilotModelRollback):
+    return await _change_pilot_model(request.task)
+
+
 @app.post("/api/vision/start")
 async def start_vision_pipeline(request: CameraStartRequest | None = None):
     """Start the real-time AI vision pipeline (webcam)."""
@@ -617,11 +723,17 @@ async def start_vision_pipeline(request: CameraStartRequest | None = None):
     async with vision_lock:
         if vision_task is not None and not vision_task.done():
             return {"status": "already_running", "mode": vision_pipeline.mode}
+        await _load_active_pilot()
         vision_pipeline.set_source(0)
         vision_pipeline.prepare()
         camera_id = request.camera_id if request else "webcam:0"
         started = False
         try:
+            runtime = getattr(vision_pipeline, "pilot_runtime", None)
+            if runtime is not None and runtime.forecast is not None:
+                calibration = vision_pipeline.calibration
+                if calibration is None or calibration.camera_id != camera_id:
+                    raise HTTPException(status_code=409, detail="The selected trajectory model needs the camera's floor calibration")
             if not await asyncio.to_thread(vision_pipeline.prepare_metric_depth, camera_id):
                 depth = vision_pipeline.metric_depth_status()
                 return {"status": "error", "detail": depth["detail"], "metric_depth": depth}
@@ -653,6 +765,47 @@ async def stop_vision_pipeline():
 class VideoScanRequest(BaseModel):
     paths: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Field(max_length=64)
     camera_id: str | None = Field(default=None, min_length=1, max_length=200)
+    pilot_versions: dict[Literal["detection", "forecast", "condition"],
+                         Annotated[str, Field(min_length=1, max_length=80)]] = Field(default_factory=dict)
+
+
+def _hash_video(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+async def _replay_candidate(path, camera_id, candidate, active):
+    global latest_vision_update
+    try:
+        video_digest = await asyncio.to_thread(_hash_video, path)
+        await vision_pipeline.scan_videos([path], camera_id)
+        if vision_pipeline.stream_status != "ended":
+            latest_vision_update = {**latest_vision_update, "pilot_replay": {
+                "status": "error",
+                "detail": "Replay did not finish. Check the recording, camera binding, and model configuration.",
+            }}
+            return
+        if not all(candidate.calls.values()):
+            latest_vision_update = {**latest_vision_update, "pilot_replay": {
+                "status": "incomplete", "calls": candidate.calls,
+                "detail": "Use a clip long enough to produce output from each selected model",
+            }}
+            return
+        if video_digest != await asyncio.to_thread(_hash_video, path):
+            raise ValueError("The recording changed during replay")
+        await asyncio.to_thread(pilot_models.record_replay, candidate.exports, video_digest,
+                                camera_id, vision_pipeline.frame_count)
+        latest_vision_update = {**latest_vision_update, "pilot_replay": {
+            "status": "completed", "calls": candidate.calls, "video_sha256": video_digest,
+        }}
+    except (OSError, ValueError, RuntimeError, TypeError):
+        logger.exception("Pilot model replay failed")
+        latest_vision_update = {**latest_vision_update, "pilot_replay": {
+            "status": "error", "detail": "Replay could not be recorded",
+        }}
+    finally:
+        vision_pipeline.pilot_runtime = active
+        candidate.close()
 
 @app.post("/api/vision/scan-video")
 async def scan_video(request: VideoScanRequest):
@@ -660,6 +813,8 @@ async def scan_video(request: VideoScanRequest):
     _require_local_vision()
     if not ENABLE_VISION or vision_pipeline is None:
         return DISABLED_VISION_MSG
+    if request.pilot_versions:
+        _require_pilot_models()
     if any(not path.strip() or "://" in path or "\x00" in path
            or PureWindowsPath(path).drive.startswith("\\\\") or path.startswith("//")
            for path in request.paths):
@@ -673,14 +828,48 @@ async def scan_video(request: VideoScanRequest):
             return {"status": "error", "detail": "No supported video files found"}
         if len(paths) > MAX_SCAN_FILES:
             raise HTTPException(status_code=422, detail=f"Select at most {MAX_SCAN_FILES} video files")
+        if request.pilot_versions and len(paths) != 1:
+            raise HTTPException(status_code=422, detail="Select one local recording to verify pilot models")
         if not await _stop_capture():
             return {"status": "error", "detail": "Capture is still stopping"}
-        result = await asyncio.to_thread(vision_pipeline.initialize)
-        if not result["loaded"]:
-            return {"status": "error", "detail": result["unavailable"]["crowd"], **result}
-        sim_engine.clear_observation()
-        vision_pipeline.prepare()
-        vision_task = asyncio.create_task(vision_pipeline.scan_videos(paths, request.camera_id))
+        candidate = None
+        active = getattr(vision_pipeline, "pilot_runtime", None)
+        started = False
+        try:
+            if request.pilot_versions:
+                exports = {}
+                for task, version in request.pilot_versions.items():
+                    if task not in MODEL_FAMILIES:
+                        raise ValueError("Unknown pilot task")
+                    export = await asyncio.to_thread(pilot_models.read, version, verify=True)
+                    if export.task != task:
+                        raise ValueError(f"The selected bundle does not match the {task} task")
+                    exports[task] = export
+                candidate = await asyncio.to_thread(_pilot_runtime, exports)
+                if candidate.forecast is not None:
+                    calibration = vision_pipeline.calibration
+                    if calibration is None or calibration.camera_id != request.camera_id:
+                        raise ValueError("Trajectory replay needs the recording's floor calibration and camera ID")
+                vision_pipeline.pilot_runtime = candidate
+            else:
+                await _load_active_pilot()
+            result = await asyncio.to_thread(vision_pipeline.initialize)
+            if not result["loaded"]:
+                return {"status": "error", "detail": result["unavailable"]["crowd"], **result}
+            sim_engine.clear_observation()
+            vision_pipeline.prepare()
+            if candidate is None:
+                vision_task = asyncio.create_task(vision_pipeline.scan_videos(paths, request.camera_id))
+            else:
+                vision_task = asyncio.create_task(_replay_candidate(
+                    paths[0], request.camera_id or "unbound-replay", candidate, active))
+            started = True
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            if candidate is not None and not started:
+                vision_pipeline.pilot_runtime = active
+                candidate.close()
     return {"status": "scanning", "mode": "video", "paths": [str(path) for path in paths]}
 
 class CalibrationRequest(BaseModel):
@@ -762,6 +951,8 @@ async def vision_status():
         "total_frames": vision_pipeline.total_frames,
         "capture_health": vision_pipeline.capture_health(),
         "vlm_analysis": vision_pipeline.last_vlm_analysis,
+        "pilot_models": latest_vision_update.get("pilot_models"),
+        "pilot_replay": latest_vision_update.get("pilot_replay"),
         "model_manager": mm_status,
     }
 

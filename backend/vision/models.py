@@ -45,7 +45,8 @@ class YOLOWorker(BaseVisionModel):
     DEFAULT_CONF = 0.20
 
     def __init__(self, model_path: str, task_name: str, classes: list = None,
-                 device: str | None = None, conf: float = None, track: bool = False):
+                 device: str | None = None, conf: float = None, track: bool = False,
+                 image_size: int | None = None, registration_name: str | None = None):
         super().__init__(model_path, device)
         self.task_name = task_name
         self.classes = classes
@@ -54,10 +55,12 @@ class YOLOWorker(BaseVisionModel):
         #: frames rather than positional.
         self.track = track
         self._names = None
+        self.image_size = image_size
+        self.registration_name = registration_name or task_name
         self.load_error = None
 
         # Register with the model manager
-        model_manager.register(task_name, "yolo", model_path, device=self.device)
+        model_manager.register(self.registration_name, "yolo", model_path, device=self.device)
 
     def load(self):
         self.load_error = None
@@ -90,7 +93,7 @@ class YOLOWorker(BaseVisionModel):
             self.loaded = True
             return True
 
-        return model_manager.load_model(self.task_name, _loader)
+        return model_manager.load_model(self.registration_name, _loader)
 
     def predict(self, frame: np.ndarray):
         if not self.loaded or self.model is None:
@@ -101,14 +104,15 @@ class YOLOWorker(BaseVisionModel):
         # `track` assigns persistent ids via ByteTrack, so the same pedestrian keeps
         # the same id between frames. Without it every id is positional and nothing
         # downstream can derive velocity or hold a track together.
+        size = {} if self.image_size is None else {"imgsz": self.image_size}
         if self.track:
             results = self.model.track(
                 frame, classes=self.classes, conf=self.conf,
-                tracker="bytetrack.yaml", persist=True, verbose=False, device=self.device,
+                tracker="bytetrack.yaml", persist=True, verbose=False, device=self.device, **size,
             )
         else:
             results = self.model(frame, classes=self.classes, conf=self.conf,
-                                 verbose=False, device=self.device)
+                                 verbose=False, device=self.device, **size)
 
         if self._names is None:
             self._names = self.model.names or {}
@@ -145,7 +149,7 @@ class YOLOWorker(BaseVisionModel):
                 detections.append(det)
 
         latency = (time.time() - start_t) * 1000
-        model_manager.record_inference(self.task_name, latency)
+        model_manager.record_inference(self.registration_name, latency)
 
         return detections
 

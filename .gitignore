@@ -2,6 +2,9 @@
 # Crowd Guard .gitignore
 # ==============================================================================
 
+# Standalone trainer with its own Git repository.
+/LLM-Trainer-/
+
 # --- Python Bytecode & Caches -------------------------------------------------
 __pycache__/
 *.py[cod]

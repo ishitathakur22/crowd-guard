@@ -161,6 +161,9 @@ class ModelManager:
         if info.device.startswith("cuda:"):
             torch.cuda.empty_cache()
 
+    def unregister(self, name: str):
+        self._models.pop(name, None)
+
     def record_inference(self, name: str, latency_ms: float):
         """Record an inference call for a model."""
         if name in self._models:
@@ -172,7 +175,7 @@ class ModelManager:
         models_status = {}
         total_vram_used = 0.0
 
-        for name, info in self._models.items():
+        for name, info in self._models.copy().items():
             models_status[name] = {
                 "loaded": info.loaded,
                 "type": info.type,
