@@ -156,11 +156,13 @@ if CAMERA_REGISTRY_PATH:
     logger.info("External vision enabled for %d calibrated cameras", len(camera_registry.camera_ids))
 elif ENABLE_VISION:
     try:
+        from .model_checkpoints import SURVEILLANCE_WEIGHTS
         from .vision.pipeline import VisionPipeline
         vision_pipeline = VisionPipeline(
             grid_width=sim_engine.width,
             grid_height=sim_engine.height,
             calibration_path=os.environ.get("CROWDGUARD_CALIBRATION_PATH"),
+            surveillance_weights=SURVEILLANCE_WEIGHTS if SURVEILLANCE_WEIGHTS.is_file() else None,
             metric_depth_config=os.environ.get("CROWDGUARD_METRIC_DEPTH_CONFIG") or None,
             metric_depth_mode=os.environ.get("CROWDGUARD_METRIC_DEPTH_MODE", "compare"),
             metric_depth_timeout=os.environ.get("CROWDGUARD_METRIC_DEPTH_TIMEOUT_SEC", "0.15"),

@@ -5,6 +5,8 @@ from pathlib import Path
 
 
 WEIGHTS_DIR = Path(__file__).resolve().parents[1] / "weights"
+SURVEILLANCE_WEIGHTS = WEIGHTS_DIR / "crowdguard-person.pt"
+SURVEILLANCE_SHA256 = "8b85178d49cd6d62d84c99fca85f79fbd7ae2bce62b92c4e11683ab0b254148e"
 YOLO_RELEASE_URL = "https://github.com/ultralytics/assets/releases/download/v8.4.0"
 # Official release metadata: https://github.com/ultralytics/assets/releases/expanded_assets/v8.4.0
 DEFAULT_YOLO_SHA256 = {

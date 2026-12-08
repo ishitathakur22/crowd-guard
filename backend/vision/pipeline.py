@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import cv2
 
+from ..model_checkpoints import SURVEILLANCE_SHA256, WEIGHTS_DIR, verify_checkpoint
 from ..observations import ObservationFrame, ObservationPerson
 from .aggregator import VisionAggregator
 from .calibration import CameraCalibration
@@ -25,7 +26,6 @@ from .models import YOLOWorker
 from .vlm import LiveSceneVLM, VLM_ENABLED_FILE
 
 logger = logging.getLogger("VisionPipeline")
-WEIGHTS_DIR = Path(__file__).resolve().parents[2] / "weights"
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
 LIVE_RETRY_SEC = 0.5
 SCENE_DESCRIPTION_INTERVAL_SEC = 15
@@ -67,7 +67,7 @@ class VisionPipeline:
     CALIBRATION_FILE = Path(__file__).resolve().parents[1] / "data" / "vision_calibration.json"
 
     def __init__(self, source=0, grid_width=100.0, grid_height=100.0, *,
-                 calibration_path=None, person_weights=None, include_traffic=True,
+                 calibration_path=None, person_weights=None, include_traffic=True, surveillance_weights=None,
                  include_scene_descriptions=True, metric_depth_config=None, metric_depth_mode="compare",
                  metric_depth_timeout=DEPTH_TIMEOUT_SEC, metric_depth_allowed=True, metric_depth_walls=(),
                  metric_depth_device="auto"):
@@ -94,6 +94,11 @@ class VisionPipeline:
         if include_traffic:
             self.workers["traffic"] = YOLOWorker(
                 str(WEIGHTS_DIR / "yolov8s.pt"), "traffic", classes=[2, 3, 5, 7],
+            )
+        self._surveillance_error = None
+        if surveillance_weights is not None:
+            self.workers["surveillance"] = YOLOWorker(
+                str(surveillance_weights), "surveillance", classes=[0], image_size=640,
             )
         self.executor = ThreadPoolExecutor(max_workers=len(self.workers))
         self.pilot_runtime = None
@@ -122,10 +127,22 @@ class VisionPipeline:
         with self._init_lock:
             loaded, unavailable = [], {}
             for name, worker in self._selected_workers().items():
+                if name == "surveillance":
+                    self._surveillance_error = None
+                    if not worker.loaded:
+                        try:
+                            verify_checkpoint(Path(worker.model_path), SURVEILLANCE_SHA256)
+                        except (OSError, ValueError) as exc:
+                            self._surveillance_error = str(exc)
+                            unavailable[name] = self._surveillance_error
+                            logger.warning("Supplemental surveillance detector unavailable: %s", exc)
+                            continue
                 if worker.loaded or worker.load():
                     loaded.append(name)
                 else:
                     unavailable[name] = worker.load_error or "model could not be loaded"
+                    if name == "surveillance":
+                        self._surveillance_error = unavailable[name]
             return {
                 "loaded": "crowd" in loaded,
                 "models": sorted(loaded),
@@ -137,6 +154,16 @@ class VisionPipeline:
         if self.pilot_runtime is not None and self.pilot_runtime.detector is not None:
             return {**self.workers, "crowd": self.pilot_runtime.detector}
         return self.workers
+
+    def _predict_surveillance(self, worker, frame):
+        if self._surveillance_error is not None:
+            return None
+        try:
+            return worker.predict(frame)
+        except Exception:
+            self._surveillance_error = "Supplemental detection failed during capture."
+            logger.exception("Supplemental surveillance detection failed")
+            return None
 
     def load_calibration(self):
         try:
@@ -260,6 +287,7 @@ class VisionPipeline:
         age = None if latest is None else round(max(0.0, time.monotonic() - latest), 3)
         samples = sorted(self._capture_latency_ms)
         p95 = round(samples[ceil(0.95 * len(samples)) - 1], 1) if samples else None
+        surveillance = self.workers.get("surveillance")
         return {
             "source": self._capture_source,
             "processed_frames": self._processed_frames,
@@ -271,6 +299,8 @@ class VisionPipeline:
             "latency_sample_count": len(samples),
             "hardware_dropped_frames": None,
             "metric_depth": self.metric_depth_status(),
+            "surveillance": {"loaded": surveillance.loaded, "error": self._surveillance_error}
+            if surveillance is not None else None,
         }
 
     async def open_capture(self, source):
@@ -457,8 +487,9 @@ class VisionPipeline:
                 fps_frames += 1
                 loop = asyncio.get_running_loop()
                 results = await asyncio.gather(*(
-                    loop.run_in_executor(self.executor, worker.predict, frame)
-                    for worker in workers.values()
+                    loop.run_in_executor(self.executor, self._predict_surveillance, worker, frame)
+                    if name == "surveillance" else loop.run_in_executor(self.executor, worker.predict, frame)
+                    for name, worker in workers.items()
                 ))
                 if self._stop_requested.is_set():
                     break
@@ -512,12 +543,13 @@ class VisionPipeline:
                 self._status("streaming")
                 self._schedule_scene_description(frame, observation)
                 if self.on_vision_update is not None:
-                    counts = {name: len(detections) for name, detections in zip(workers, results)}
+                    counts = {name: len(detections) for name, detections in zip(workers, results)
+                              if detections is not None}
                     self.on_vision_update({
                         "stream_status": "streaming", "mode": self.mode,
                         "fps": self.fps, "latency_ms": round(latency_ms, 1),
                         "frame": self.frame_count, "total_frames": self.total_frames,
-                        "detections": counts, "total_detections": sum(counts.values()),
+                        "detections": counts, "total_detections": sum(counts.values()) - counts.get("surveillance", 0),
                         "model_manager": model_manager.get_status(),
                         "vlm_analysis": self.last_vlm_analysis, "pilot_models": pilot_result,
                     })

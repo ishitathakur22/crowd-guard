@@ -1699,14 +1699,18 @@ function updateVisionDashboard(data) {
     }
 
     const detEl = document.getElementById('vision-detections');
-    if (detEl && data.detections) {
+    if (detEl && (data.detections || data.stream_status && data.stream_status !== 'streaming')) {
         let html = '';
-        for (const [task, count] of Object.entries(data.detections)) {
+        for (const [task, count] of Object.entries(data.detections || {})) {
             const colorMap = { crowd: '#3b82f6', traffic: '#f59e0b', anomaly: '#ef4444', flow: '#8b5cf6' };
             const color = Object.hasOwn(colorMap, task) ? colorMap[task] : '#64748b';
             html += `<div class="vision-det-row">`;
-            html += `<span class="vision-det-label" style="color:${color}">● ${escapeHtml(task)}</span>`;
+            const label = task === 'surveillance' ? 'Custom surveillance detector' : task;
+            html += `<span class="vision-det-label" style="color:${color}">● ${escapeHtml(label)}</span>`;
             html += `<span class="vision-det-count">${Number(count)}</span></div>`;
+        }
+        if (health?.surveillance?.error) {
+            html += `<div class="vision-det-row">Custom surveillance detector unavailable. ${escapeHtml(health.surveillance.error)}</div>`;
         }
         detEl.innerHTML = html || '<div style="color:var(--text-dim);font-size:0.72rem;">No detections</div>';
     }

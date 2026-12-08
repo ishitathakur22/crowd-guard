@@ -198,6 +198,32 @@ def test_capture_health_tracks_disconnect_recovery_and_stop(camera, monkeypatch)
     assert health["capture_to_observation_p95_ms"] >= 0
 
 
+def test_supplemental_surveillance_reports_separate_counts_and_isolates_failure(camera):
+    camera, _ = camera
+
+    class Supplemental:
+        loaded = True
+
+        def predict(self, _image):
+            if updates:
+                raise RuntimeError("supplemental inference failed")
+            return [{"class": 0} for _ in range(10)]
+
+    updates, observations = [], []
+    camera.workers = {"crowd": FixtureWorker(), "surveillance": Supplemental()}
+    camera.on_observation = observations.append
+    camera.on_vision_update = lambda event: updates.append(event) if event.get("detections") is not None else None
+    capture = FixtureCapture()
+    asyncio.run(camera.run_capture(capture, "replay", "west", realtime=False))
+
+    assert capture.released and camera.stream_status == "ended"
+    assert [[person.track_id for person in frame.people] for frame in observations] == [["p1"], []]
+    assert updates[0]["detections"]["surveillance"] == 10
+    assert updates[0]["total_detections"] == updates[0]["detections"]["crowd"]
+    assert "surveillance" not in updates[1]["detections"]
+    assert camera.capture_health()["surveillance"]["error"] == "Supplemental detection failed during capture."
+
+
 def test_capture_health_bounds_latency_and_refreshes_in_status_and_stream(camera, monkeypatch):
     camera, _ = camera
     now = 125.125
