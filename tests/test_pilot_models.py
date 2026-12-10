@@ -18,13 +18,13 @@ from backend.vision import pilot
 from backend.vision.pipeline import VisionPipeline
 
 
-def _bundle(registry, task, version, labels, prep, weights):
+def _bundle(registry, task, version, labels, prep, weights, *, family=None):
     directory = registry.directory / version
     directory.mkdir(parents=True)
     path = directory / "model.pt"
     torch.save(weights, path)
     (directory / "manifest.json").write_text(json.dumps({
-        "schema_version": 1, "task": task, "model_family": MODEL_FAMILIES[task], "version": version,
+        "schema_version": 1, "task": task, "model_family": family or MODEL_FAMILIES[task][0], "version": version,
         "labels": labels, "preprocessing": prep, "metrics": {}, "weights": path.name,
         "sha256": sha256(path.read_bytes()).hexdigest(),
     }), encoding="utf-8")
@@ -60,8 +60,15 @@ def test_recorded_models_replay_activate_and_roll_back(tmp_path, monkeypatch):
                      "coordinate_units": "meters", "sample_interval_sec": .1}
     forecast = _bundle(registry, "forecast", "forecast-a", [], forecast_prep, trajectory.state_dict())
     broken = _bundle(registry, "forecast", "forecast-b", [], forecast_prep, {})
-    trajectory[-1].bias.data[:] = torch.tensor([2.0, 3.0])
-    alternate = _bundle(registry, "forecast", "forecast-c", [], forecast_prep, trajectory.state_dict())
+    encoder = torch.nn.GRU(2, 4, batch_first=True)
+    head = torch.nn.Linear(4, 2)
+    for parameter in (*encoder.parameters(), *head.parameters()):
+        parameter.data.zero_()
+    head.bias.data[:] = torch.tensor([8.0, 12.0])
+    gru_weights = {**{f"encoder.{name}": value for name, value in encoder.state_dict().items()},
+                   **{f"head.{name}": value for name, value in head.state_dict().items()}}
+    alternate = _bundle(registry, "forecast", "forecast-c", [], forecast_prep, gru_weights,
+                        family="crowd-trajectory-gru-v1")
     condition_net = torchvision.models.video.mc3_18(weights=None)
     condition_net.fc = torch.nn.Linear(condition_net.fc.in_features, 1)
     condition_net.fc.weight.data.zero_()
@@ -137,6 +144,8 @@ def test_recorded_models_replay_activate_and_roll_back(tmp_path, monkeypatch):
             })).status_code == 200
             await main.vision_task
             assert (await client.get("/api/vision/status")).json()["pilot_replay"]["status"] == "completed"
+            updated = (await client.get("/api/vision/status")).json()["pilot_models"]
+            assert np.asarray(updated["paths"][0]["points"]) == pytest.approx(np.array([[5., 5.], [7., 8.]]))
             assert (await client.post(prefix + "/activate", json={
                 "task": "forecast", **alternate.reference(),
             })).status_code == 200

@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "health_fields": [
+    "status",
+    "vision"
+  ],
+  "readiness": {
+    "status": "ready",
+    "simulation": "running"
+  },
+  "config": {
+    "vision_enabled": false
+  },
+  "state_fields": [
+    "active_diverts",
+    "agents",
+    "alerts",
+    "autopilot",
+    "avg_density",
+    "bottlenecks",
+    "clock_hour",
+    "forecast_observation",
+    "forecast_source",
+    "forecast_uncertainty",
+    "forecast_warnings",
+    "gate_advisories",
+    "gates",
+    "hazard_zones",
+    "max_density",
+    "observation",
+    "predictions",
+    "real_agents",
+    "signs",
+    "sim_speed",
+    "sim_time_sec",
+    "suggested_routes",
+    "total_agents",
+    "total_rerouted",
+    "zone_densities"
+  ],
+  "heatmap_fields": [
+    "flow_vectors",
+    "heatmap",
+    "height",
+    "observation",
+    "width"
+  ],
+  "predictions_fields": [
+    "forecast_observation",
+    "forecast_source",
+    "observation",
+    "predictions"
+  ],
+  "grid_fields": [
+    "concessions",
+    "exits",
+    "gates",
+    "grid",
+    "height",
+    "signs",
+    "type",
+    "width"
+  ],
+  "dimensions": [
+    40,
+    30
+  ],
+  "grid_sha256": "9bd5a6c157f1511f8341b71df7a81c0d405320deec25e32a4850c590f915a4c9",
+  "gate_ids": [
+    "gate_0",
+    "gate_1",
+    "gate_2",
+    "gate_3",
+    "gate_4"
+  ],
+  "tick_fields": [
+    "heatmap",
+    "state",
+    "type"
+  ],
+  "tick_state_fields": [
+    "active_diverts",
+    "agents",
+    "alerts",
+    "autopilot",
+    "avg_density",
+    "bottlenecks",
+    "clock_hour",
+    "forecast_observation",
+    "forecast_source",
+    "forecast_uncertainty",
+    "forecast_warnings",
+    "gate_advisories",
+    "gates",
+    "hazard_zones",
+    "max_density",
+    "observation",
+    "predictions",
+    "real_agents",
+    "signs",
+    "sim_speed",
+    "sim_time_sec",
+    "suggested_routes",
+    "total_agents",
+    "total_rerouted",
+    "zone_densities"
+  ],
+  "gate_control": {
+    "status": "success",
+    "gate_id": "gate_0",
+    "action": "CLOSE"
+  },
+  "alert_response": {
+    "status": "success",
+    "alert_id": "parity-fixture"
+  }
+}

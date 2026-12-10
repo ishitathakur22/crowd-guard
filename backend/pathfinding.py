@@ -13,6 +13,7 @@ import heapq
 import numpy as np
 from typing import List, Tuple, Dict, Optional
 from .models import Point, CellType
+from .rust_sim import native_simulation
 
 
 # Density-weighted pathfinding constants (per spec §4.3)
@@ -171,6 +172,10 @@ def build_flow_field(
         nearest exit and `next_step[y][x]` is (x, y) of the cell to move to from
         (x, y), or (-1, -1) if the cell is a wall, unreachable, or already an exit.
     """
+    native = native_simulation()
+    if native is not None:
+        return native.flow_field(grid, density_grid, goals)
+
     height = len(grid)
     width = len(grid[0]) if height else 0
     dist = np.full((height, width), np.inf, dtype=np.float64)

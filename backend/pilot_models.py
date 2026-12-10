@@ -12,9 +12,9 @@ from .model_checkpoints import verify_checkpoint
 
 
 MODEL_FAMILIES = {
-    "detection": "ultralytics-yolo",
-    "forecast": "crowd-trajectory-mlp-v1",
-    "condition": "torchvision-mc3-18",
+    "detection": ("ultralytics-yolo",),
+    "forecast": ("crowd-trajectory-mlp-v1", "crowd-trajectory-gru-v1"),
+    "condition": ("torchvision-mc3-18",),
 }
 _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -24,6 +24,7 @@ _MAX_MANIFEST_SIZE = 128 * 1024
 @dataclass(frozen=True)
 class PilotModel:
     task: str
+    family: str
     version: str
     digest: str
     weights: Path
@@ -61,7 +62,8 @@ class PilotModels:
         if not isinstance(entry, dict) or entry.get("schema_version") != 1 or entry.get("version") != version:
             raise ValueError("Model manifest schema or version is invalid")
         task = entry.get("task")
-        if not isinstance(task, str) or task not in MODEL_FAMILIES or entry.get("model_family") != MODEL_FAMILIES[task]:
+        family = entry.get("model_family")
+        if not isinstance(task, str) or family not in MODEL_FAMILIES.get(task, ()):
             raise ValueError("Model family is unsupported for this pilot task")
         weights_name = entry.get("weights")
         if not isinstance(weights_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.pt", weights_name):
@@ -78,7 +80,7 @@ class PilotModels:
         for key in ("preprocessing", "metrics"):
             if not isinstance(entry.get(key), dict):
                 raise ValueError(f"Model manifest requires a {key} object")
-        model = PilotModel(task, version, sha256(raw).hexdigest(), weights, digest, tuple(labels),
+        model = PilotModel(task, family, version, sha256(raw).hexdigest(), weights, digest, tuple(labels),
                            entry["preprocessing"], entry["metrics"])
         if verify:
             model.verify_weights()

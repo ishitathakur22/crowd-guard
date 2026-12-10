@@ -28,7 +28,13 @@ jobs:
           .venv-deploy/bin/python -m pip install -r requirements-deploy.txt
           .venv-deploy/bin/python -m pip check
       - name: Verify simulation startup and dashboard transport
-        run: .venv-deploy/bin/python scripts/smoke_deploy.py
+        run: .venv-deploy/bin/python scripts/smoke_deploy.py --check-reference tests/fixtures/rust_api_reference.json
+      - name: Verify native simulation kernel parity
+        working-directory: rust/crowdguard-sim
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          ../../.venv-deploy/bin/python ../../scripts/rust_sim_parity.py --library target/release/libcrowdguard_sim.so
 
   pilot:
     name: Synthetic edge pilot

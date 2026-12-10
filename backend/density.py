@@ -16,6 +16,8 @@ from .models import (
 import time
 import uuid
 
+from .rust_sim import native_simulation
+
 
 # Simulated seconds advanced per density-history sample. Must match
 # `simulation.TICK_DURATION_SEC`: history is appended once per tick, and
@@ -72,6 +74,9 @@ def local_density(field, radius: int = 1):
     r = int(radius)
     if r <= 0:
         return field
+    native = native_simulation()
+    if native is not None:
+        return native.local_density(field, r)
     h, w = field.shape
     padded = np.pad(field, r, mode="constant", constant_values=0.0)
     size = 2 * r + 1

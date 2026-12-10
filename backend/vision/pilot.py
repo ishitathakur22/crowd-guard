@@ -60,6 +60,24 @@ def read_zones(path):
     return data
 
 
+class ResidualTrajectoryGRU(nn.Module):
+    """Inference for the trainer's version 1 residual trajectory export in metres."""
+
+    def __init__(self, hidden, steps):
+        super().__init__()
+        self.steps = steps
+        self.encoder = nn.GRU(2, hidden, batch_first=True)
+        self.head = nn.Linear(hidden, steps * 2)
+
+    def forward(self, history):
+        velocity = history.reshape(len(history), -1, 2).diff(dim=1)
+        _, state = self.encoder(velocity / 0.25)
+        steps = torch.arange(1, self.steps + 1, device=history.device, dtype=history.dtype)
+        baseline = velocity[:, -1:, :] * steps[None, :, None]
+        correction = self.head(state[-1]).reshape(-1, self.steps, 2) * 0.25
+        return (baseline + correction).flatten(1)
+
+
 class TrajectoryForecast:
     def __init__(self, export, device):
         config = export.preprocessing
@@ -70,8 +88,11 @@ class TrajectoryForecast:
         hidden = _number(config, "hidden_size", 4, 4096, integer=True)
         self.interval = _number(config, "sample_interval_sec", 0.01, 10)
         self.device = device
-        self.model = nn.Sequential(nn.Linear(self.history_size * 2, hidden), nn.ReLU(),
-                                   nn.Linear(hidden, self.future_size * 2))
+        if export.family == "crowd-trajectory-gru-v1":
+            self.model = ResidualTrajectoryGRU(hidden, self.future_size)
+        else:
+            self.model = nn.Sequential(nn.Linear(self.history_size * 2, hidden), nn.ReLU(),
+                                       nn.Linear(hidden, self.future_size * 2))
         self.model.load_state_dict(torch.load(export.weights, map_location="cpu", weights_only=True))
         self.model.to(device).eval()
         self.tracks = {}

@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "scenarios": [
+    {
+      "name": "seeded-gate-control",
+      "seed": 4242,
+      "prefill": 48,
+      "ticks": 12,
+      "gate_commands": [
+        {"tick": 2, "gate_id": "gate_0", "action": "THROTTLE_FLOW", "rate": 1.25},
+        {"tick": 7, "gate_id": "gate_0", "action": "OPEN_FULL", "rate": 3.5}
+      ]
+    },
+    {
+      "name": "camera-coverage-handoff",
+      "seed": 132,
+      "prefill": 0,
+      "ticks": 7,
+      "venue": {
+        "width": 10,
+        "height": 6,
+        "walls": [[4, 1]],
+        "gates": [{"id": "west", "position": [0, 1], "line": [[0, 0], [0, 2]], "inward": [1, 0]}],
+        "exits": [[9, 2]]
+      },
+      "camera_priority": ["north", "east"],
+      "camera_coverage": {
+        "north": [[0, 0], [6, 0], [6, 6], [0, 6]],
+        "east": [[4, 0], [10, 0], [10, 6], [4, 6]]
+      },
+      "observations": [
+        {"tick": 0, "camera_id": "north", "sequence": 0, "people": [[4.2, 2.2, 1], [4.4, 2.2, 2]]},
+        {"tick": 0, "camera_id": "east", "sequence": 0, "people": [[4.2, 2.2, 8], [8.2, 2.2, 5]]},
+        {"tick": 2, "camera_id": "east", "sequence": 1, "people": [[4.2, 2.2, 8]]},
+        {"tick": 4, "camera_id": "east", "sequence": 2, "people": [
+          [8.1, 2.1, 10], [8.1, 2.1, 11], [8.1, 2.1, 12], [8.1, 2.1, 13], [8.1, 2.1, 14],
+          [8.1, 2.1, 15], [8.1, 2.1, 16], [8.1, 2.1, 17], [8.1, 2.1, 18], [8.1, 2.1, 19],
+          [8.1, 2.1, 20], [8.1, 2.1, 21], [8.1, 2.1, 22], [8.1, 2.1, 23], [8.1, 2.1, 24]
+        ]}
+      ]
+    }
+  ]
+}
