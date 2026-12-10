@@ -66,8 +66,10 @@ class PilotModels:
         if not isinstance(task, str) or family not in MODEL_FAMILIES.get(task, ()):
             raise ValueError("Model family is unsupported for this pilot task")
         weights_name = entry.get("weights")
-        if not isinstance(weights_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.pt", weights_name):
-            raise ValueError("Model weights must be a local .pt file inside the bundle")
+        suffix = r"(?:pt|safetensors)" if task == "forecast" else "pt"
+        if not isinstance(weights_name, str) or not re.fullmatch(rf"[A-Za-z0-9][A-Za-z0-9_.-]*\.{suffix}", weights_name):
+            formats = ".pt or .safetensors" if task == "forecast" else ".pt"
+            raise ValueError(f"Model weights must be a local {formats} file inside the bundle")
         weights = directory / weights_name
         digest = entry.get("sha256")
         if weights.is_symlink() or not isinstance(digest, str) or not _DIGEST.fullmatch(digest):

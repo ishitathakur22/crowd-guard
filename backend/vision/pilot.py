@@ -93,7 +93,17 @@ class TrajectoryForecast:
         else:
             self.model = nn.Sequential(nn.Linear(self.history_size * 2, hidden), nn.ReLU(),
                                        nn.Linear(hidden, self.future_size * 2))
-        self.model.load_state_dict(torch.load(export.weights, map_location="cpu", weights_only=True))
+        if export.weights.suffix == ".safetensors":
+            from safetensors import SafetensorError
+            from safetensors.torch import load_file
+
+            try:
+                state = load_file(export.weights)
+            except SafetensorError as exc:
+                raise ValueError("The forecast bundle contains invalid safetensors weights") from exc
+        else:
+            state = torch.load(export.weights, map_location="cpu", weights_only=True)
+        self.model.load_state_dict(state)
         self.model.to(device).eval()
         self.tracks = {}
         self.paths = []

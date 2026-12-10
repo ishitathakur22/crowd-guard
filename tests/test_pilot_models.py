@@ -3,6 +3,9 @@
 import asyncio
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
+import shutil
 
 import numpy as np
 import pytest
@@ -18,11 +21,18 @@ from backend.vision import pilot
 from backend.vision.pipeline import VisionPipeline
 
 
-def _bundle(registry, task, version, labels, prep, weights, *, family=None):
+def _bundle(registry, task, version, labels, prep, weights, *, family=None, format="pt"):
     directory = registry.directory / version
     directory.mkdir(parents=True)
-    path = directory / "model.pt"
-    torch.save(weights, path)
+    path = directory / f"model.{format}"
+    if isinstance(weights, Path):
+        shutil.copyfile(weights, path)
+    elif format == "safetensors":
+        from safetensors.torch import save_file
+
+        save_file(weights, path)
+    else:
+        torch.save(weights, path)
     (directory / "manifest.json").write_text(json.dumps({
         "schema_version": 1, "task": task, "model_family": family or MODEL_FAMILIES[task][0], "version": version,
         "labels": labels, "preprocessing": prep, "metrics": {}, "weights": path.name,
@@ -50,7 +60,10 @@ class _Tracker:
         return [{"center": [10, 10], "class": 0, "track_id": "person-a", "conf": .9}]
 
 
-def test_recorded_models_replay_activate_and_roll_back(tmp_path, monkeypatch):
+@pytest.mark.parametrize("gru_format", ["pt", "safetensors"] + (
+    ["rust"] if os.environ.get("CROWDGUARD_NATIVE_FORECAST_FIXTURE") else []
+))
+def test_recorded_models_replay_activate_and_roll_back(tmp_path, monkeypatch, gru_format):
     registry = PilotModels(tmp_path / "models")
     trajectory = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.ReLU(), torch.nn.Linear(4, 2))
     for parameter in trajectory.parameters():
@@ -67,8 +80,13 @@ def test_recorded_models_replay_activate_and_roll_back(tmp_path, monkeypatch):
     head.bias.data[:] = torch.tensor([8.0, 12.0])
     gru_weights = {**{f"encoder.{name}": value for name, value in encoder.state_dict().items()},
                    **{f"head.{name}": value for name, value in head.state_dict().items()}}
+    expected_offset = [2., 3.]
+    if gru_format == "rust":
+        fixture = Path(os.environ["CROWDGUARD_NATIVE_FORECAST_FIXTURE"])
+        gru_weights = fixture / "model.safetensors"
+        expected_offset = json.loads((fixture / "expected-offset.json").read_text(encoding="utf-8"))
     alternate = _bundle(registry, "forecast", "forecast-c", [], forecast_prep, gru_weights,
-                        family="crowd-trajectory-gru-v1")
+                        family="crowd-trajectory-gru-v1", format="pt" if gru_format == "pt" else "safetensors")
     condition_net = torchvision.models.video.mc3_18(weights=None)
     condition_net.fc = torch.nn.Linear(condition_net.fc.in_features, 1)
     condition_net.fc.weight.data.zero_()
@@ -145,7 +163,8 @@ def test_recorded_models_replay_activate_and_roll_back(tmp_path, monkeypatch):
             await main.vision_task
             assert (await client.get("/api/vision/status")).json()["pilot_replay"]["status"] == "completed"
             updated = (await client.get("/api/vision/status")).json()["pilot_models"]
-            assert np.asarray(updated["paths"][0]["points"]) == pytest.approx(np.array([[5., 5.], [7., 8.]]))
+            assert np.asarray(updated["paths"][0]["points"]) == pytest.approx(
+                np.array([[5., 5.], [5. + value for value in expected_offset]]))
             assert (await client.post(prefix + "/activate", json={
                 "task": "forecast", **alternate.reference(),
             })).status_code == 200

@@ -8,5 +8,6 @@ ultralytics==8.4.219
 opencv-python==5.1.0.95
 lap==0.5.14
 huggingface-hub==2.5.0
+safetensors==0.8.0
 
 # llama-cpp-python is optional and built separately for the target hardware.
