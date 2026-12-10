@@ -15,6 +15,7 @@ os.environ.setdefault("YOLO_AUTOINSTALL", "False")
 
 import cv2
 
+from backend.model_checkpoints import CROWD_MODEL_SPECS, crowd_worker_options, get_crowd_model_spec
 from backend.vision.models import YOLOWorker
 from backend.vision.pipeline import VisionPipeline, WEIGHTS_DIR
 
@@ -71,7 +72,7 @@ def export_mot(images, weights, output, *, detect_only=False):
     if detect_only and any(number != index for index, number in enumerate(numbers, start=1)):
         raise ValueError("A detection export for scoring needs consecutive image numbers starting at 1")
 
-    worker = YOLOWorker(str(weights), "mot_export", classes=[0], track=not detect_only)
+    worker = YOLOWorker(str(weights), "mot_export", classes=[0], track=not detect_only, **crowd_worker_options(weights))
     if not worker.load():
         raise RuntimeError(worker.load_error or f"Could not load the local person detector at {weights}")
     tracks = {}
@@ -107,9 +108,16 @@ def main():
     mot.add_argument("--images", type=Path, required=True)
     mot.add_argument("--detect-only", action="store_true", help="export raw person detections without tracking")
     for command in (observations, mot):
-        command.add_argument("--weights", type=Path, default=WEIGHTS_DIR / "yolov8n.pt")
+        detector = command.add_mutually_exclusive_group()
+        detector.add_argument("--weights", type=Path)
+        detector.add_argument("--crowd-model", choices=tuple(CROWD_MODEL_SPECS))
         command.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.weights is None:
+        args.weights = (
+            get_crowd_model_spec(args.crowd_model, weights_dir=WEIGHTS_DIR)["path"]
+            if args.crowd_model is not None else WEIGHTS_DIR / "yolov8n.pt"
+        )
 
     inputs = [args.weights]
     inputs += [args.video, args.calibration] if args.command == "observations" else [args.images]

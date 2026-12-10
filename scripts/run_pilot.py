@@ -15,6 +15,7 @@ import time
 REPOSITORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY))
 
+from backend.model_checkpoints import CROWD_MODEL_SPECS, get_crowd_model_spec
 from scripts import eval_venue
 
 
@@ -246,12 +247,16 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new directory for the pilot report")
     detector = parser.add_mutually_exclusive_group()
     detector.add_argument("--weights", type=Path, help="local detector checkpoint")
+    detector.add_argument("--crowd-model", choices=tuple(CROWD_MODEL_SPECS), help="built-in crowd detector profile")
     detector.add_argument("--detections", type=Path, help="existing calibrated detector JSONL")
     parser.add_argument("--keep-detections", action="store_true",
                         help="retain per-person detector coordinates in the output directory")
     args = parser.parse_args()
+    weights = args.weights
+    if weights is None and args.crowd_model is not None:
+        weights = get_crowd_model_spec(args.crowd_model, weights_dir=REPOSITORY / "weights")["path"]
     try:
-        report = run_pilot(args.manifest, args.out, weights=args.weights,
+        report = run_pilot(args.manifest, args.out, weights=weights,
                            detections=args.detections, keep_detections=args.keep_detections)
     except (OSError, ValueError, RuntimeError, ImportError) as exc:
         parser.exit(1, f"{exc}\n")

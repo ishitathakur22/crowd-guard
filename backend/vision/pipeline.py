@@ -15,7 +15,15 @@ from uuid import uuid4
 
 import cv2
 
-from ..model_checkpoints import SURVEILLANCE_SHA256, WEIGHTS_DIR, verify_checkpoint
+from ..model_checkpoints import (
+    CROWD_MODEL_SPECS,
+    SURVEILLANCE_SHA256,
+    WEIGHTS_DIR,
+    crowd_worker_options,
+    get_crowd_model_spec,
+    infer_crowd_model_mode,
+    verify_checkpoint,
+)
 from ..observations import ObservationFrame, ObservationPerson
 from .aggregator import VisionAggregator
 from .calibration import CameraCalibration
@@ -67,7 +75,8 @@ class VisionPipeline:
     CALIBRATION_FILE = Path(__file__).resolve().parents[1] / "data" / "vision_calibration.json"
 
     def __init__(self, source=0, grid_width=100.0, grid_height=100.0, *,
-                 calibration_path=None, person_weights=None, include_traffic=True, surveillance_weights=None,
+                 calibration_path=None, person_weights=None, crowd_model="default",
+                 include_traffic=True, surveillance_weights=None,
                  include_scene_descriptions=True, metric_depth_config=None, metric_depth_mode="compare",
                  metric_depth_timeout=DEPTH_TIMEOUT_SEC, metric_depth_allowed=True, metric_depth_walls=(),
                  metric_depth_device="auto"):
@@ -87,10 +96,8 @@ class VisionPipeline:
         self._metric_depth = LiveDepth(metric_depth_config, mode=metric_depth_mode, timeout=metric_depth_timeout,
                                       allowed=metric_depth_allowed, walls=metric_depth_walls, device=metric_depth_device)
 
-        self.workers = {
-            "crowd": YOLOWorker(str(person_weights or WEIGHTS_DIR / "yolov8n.pt"),
-                                "crowd", classes=[0], track=True),
-        }
+        crowd_worker, self.crowd_model = self._make_crowd_worker(crowd_model, person_weights)
+        self.workers = {"crowd": crowd_worker}
         if include_traffic:
             self.workers["traffic"] = YOLOWorker(
                 str(WEIGHTS_DIR / "yolov8s.pt"), "traffic", classes=[2, 3, 5, 7],
@@ -121,6 +128,85 @@ class VisionPipeline:
         self._scene_session = None
         self._next_scene_time = 0.0
         self.load_calibration()
+
+    def _make_crowd_worker(self, crowd_model="default", person_weights=None):
+        if person_weights is not None:
+            inferred = infer_crowd_model_mode(person_weights)
+            options = crowd_worker_options(person_weights)
+            worker = YOLOWorker(str(person_weights), "crowd", classes=[0], track=True, **options)
+            return worker, inferred or "custom"
+        spec = get_crowd_model_spec(crowd_model, weights_dir=WEIGHTS_DIR)
+        worker = YOLOWorker(str(spec["path"]), "crowd", classes=[0], track=True, **crowd_worker_options(spec["mode"]))
+        return worker, spec["mode"]
+
+    def crowd_model_status(self):
+        """Describe the active crowd detector mode and readiness of each built-in mode."""
+        modes = []
+        for mode in CROWD_MODEL_SPECS:
+            spec = get_crowd_model_spec(mode, weights_dir=WEIGHTS_DIR)
+            path = spec["path"]
+            available = path.is_file()
+            verified = False
+            error = None
+            try:
+                verify_checkpoint(path, spec["sha256"])
+                verified = True
+            except (OSError, ValueError) as exc:
+                error = (
+                    f"{path.name} is missing. Run: python download_models.py --with-crowdhuman"
+                    if mode == "crowdhuman" and not available
+                    else str(exc)
+                )
+            modes.append({
+                "mode": spec["mode"],
+                "label": spec["label"],
+                "architecture": spec["architecture"],
+                "license": spec["license"],
+                "non_commercial": spec["non_commercial"],
+                "filename": spec["filename"],
+                "image_size": spec["image_size"],
+                "iou": spec["iou"],
+                "max_det": spec["max_det"],
+                "available": available,
+                "verified": verified,
+                "error": error,
+            })
+        crowd = self.workers.get("crowd")
+        return {
+            "mode": self.crowd_model,
+            "weights": Path(crowd.model_path).name if crowd is not None else None,
+            "loaded": bool(crowd is not None and crowd.loaded),
+            "pilot_override": bool(self.pilot_runtime is not None and self.pilot_runtime.detector is not None),
+            "running": self.running,
+            "modes": modes,
+        }
+
+    def set_crowd_model(self, mode):
+        """Switch the primary crowd detector mode while capture is stopped."""
+        if self.running:
+            raise RuntimeError("Stop local capture or replay before changing the crowd detector")
+        spec = get_crowd_model_spec(mode, weights_dir=WEIGHTS_DIR)
+        path = spec["path"]
+        if not path.is_file() and spec["mode"] == "crowdhuman":
+            raise ValueError(
+                f"{path.name} is missing. Run: python download_models.py --with-crowdhuman"
+            )
+        verify_checkpoint(path, spec["sha256"])
+
+        previous = self.workers.get("crowd")
+        if (
+            self.crowd_model == spec["mode"]
+            and previous is not None
+            and Path(previous.model_path).resolve() == path.resolve()
+        ):
+            return self.crowd_model_status()
+
+        if previous is not None and hasattr(previous, "unload"):
+            previous.unload()
+        worker, effective_mode = self._make_crowd_worker(spec["mode"], None)
+        self.workers["crowd"] = worker
+        self.crowd_model = effective_mode
+        return self.crowd_model_status()
 
     def initialize(self):
         """Load only the detection workers. Narrative models are optional."""
@@ -546,7 +632,7 @@ class VisionPipeline:
                     counts = {name: len(detections) for name, detections in zip(workers, results)
                               if detections is not None}
                     self.on_vision_update({
-                        "stream_status": "streaming", "mode": self.mode,
+                        "stream_status": "streaming", "mode": self.mode, "crowd_model": self.crowd_model,
                         "fps": self.fps, "latency_ms": round(latency_ms, 1),
                         "frame": self.frame_count, "total_frames": self.total_frames,
                         "detections": counts, "total_detections": sum(counts.values()) - counts.get("surveillance", 0),

@@ -73,6 +73,13 @@ If the pilot uses scene descriptions, save timestamped notes locally for operato
 
 To run the Stanford-trained person detector alongside the embedded camera models, copy the `best.pt` from export `job-1-9766cfd87174` to `weights/crowdguard-person.pt` and restart CrowdGuard. The server verifies this specific checkpoint and starts it automatically with capture. **Custom surveillance detector** shows its per-frame count. Crowd totals, tracks, and alerts continue to use the primary detector's observations. A failed supplemental detector leaves primary capture running.
 
+To use the optional dense-crowd full-body detector (`wesjos/YOLO26n-Crowdhuman-FullBody-Detection`, YOLO26n-P2, `640×640`, `max_det=700`, `iou=0.7`), fetch its SHA-256-verified checkpoint and switch **Crowd detector** in **Vision Capture** (or set `CROWDGUARD_CROWD_MODEL=crowdhuman`, or pass `--crowd-model crowdhuman` to `scripts/check_edge.py`, `scripts/export_vision.py`, `scripts/publish_camera.py`, or `scripts/run_pilot.py`). Note that these weights inherit CrowdHuman's **CC BY-NC 4.0** non-commercial restriction alongside **AGPL-3.0**, so CrowdGuard keeps `yolov8n.pt` as the default.
+
+```powershell
+.\.venv\Scripts\python.exe download_models.py --with-crowdhuman
+.\.venv\Scripts\python.exe scripts/check_edge.py --crowd-model crowdhuman --inference track --frames 20 --require-cuda
+```
+
 ## Calibrate a fixed camera
 
 Submit measured floor correspondences to `POST /api/vision/calibration` while capture is stopped. Send the source's `camera_id` and capture `frame_size` as `[width, height]`. Pair at least four `reference_points_img` in pixels with their `reference_points_grid` on the venue's one-metre grid. Set `coverage_polygon_grid` to the visible floor boundary, keeping all vertices inside the declared camera view.

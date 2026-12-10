@@ -53,7 +53,7 @@ flowchart LR
 
 ### Vision & AI (Local)
 
-- **Detection and tracking.** YOLOv8n and ByteTrack produce pedestrian foot positions. The traffic worker contributes to the camera preview. Calibrated observations carry capture time, camera ID, measured coverage and calibration revision.
+- **Detection and tracking.** YOLOv8n (`default`) or optional dense-crowd full-body YOLO26n-P2 (`crowdhuman`, non-commercial `CC BY-NC 4.0`) paired with ByteTrack produce pedestrian foot positions. The traffic worker contributes to the camera preview. Calibrated observations carry capture time, camera ID, measured coverage and calibration revision.
 - **Optional metric depth.** A locally verified ONNX model compares depth-derived positions with homography for a calibrated camera. Shadow pilots can explicitly enable floor screening or position fusion. [Metric depth](docs/pilot-metric-depth.md)
 - **Observed density.** Fresh camera counts replace simulated counts in covered cells. The dashboard identifies camera and replay data, partial coverage and fallback when observations expire.
 - **Shadow pilot.** CrowdGuard publishes warnings and gate proposals for review. Camera-backed forecasts need independent venue measurements before operational use.
@@ -126,7 +126,9 @@ http://localhost:8001/static/index.html
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `ENABLE_VISION` | `1` | Set to `0`, `false`, or `no` to disable the YOLO vision stack (simulation-only mode). |
+| `CROWDGUARD_CROWD_MODEL` | `default` | Primary crowd detector mode (`default` for `yolov8n.pt`, or `crowdhuman` for optional non-commercial YOLO26n-P2 CrowdHuman full-body weights downloaded via `python download_models.py --with-crowdhuman`). |
 | `CROWD_VISION_DEVICE` | `auto` | Choose the first visible CUDA device when available, or CPU otherwise. Set `cpu` or a CUDA ordinal such as `cuda:1` to override YOLO placement. |
+| `CROWD_SIM_DEVICE` | `auto` | Run Social Force physics, spatial density grids, and batch forecast smoothing on CUDA when available (`pytorch_cuda`), or fall back to CPU (`cpu`). |
 | `CROWD_SEED` | `1337` | Integer RNG seed controlling all derived simulation, physics, and ingress substreams. |
 | `CROWDGUARD_PILOT` | `0` | Set to `1` for the observation-only venue pilot. |
 | `CROWDGUARD_VISION_TOKEN` | Unset | Bearer token for external observation ingestion. Keep the value outside the repository. |

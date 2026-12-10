@@ -9,7 +9,7 @@ import logging
 from importlib import import_module
 from pathlib import Path
 
-from ..model_checkpoints import DEFAULT_YOLO_SHA256, WEIGHTS_DIR, verify_checkpoint
+from ..model_checkpoints import DEFAULT_YOLO_SHA256, WEIGHTS_DIR, expected_yolo_sha256, verify_checkpoint
 from .model_manager import model_manager, resolve_device
 
 logger = logging.getLogger("VisionModels")
@@ -46,7 +46,8 @@ class YOLOWorker(BaseVisionModel):
 
     def __init__(self, model_path: str, task_name: str, classes: list = None,
                  device: str | None = None, conf: float = None, track: bool = False,
-                 image_size: int | None = None, registration_name: str | None = None):
+                 image_size: int | None = None, registration_name: str | None = None,
+                 iou: float | None = None, max_det: int | None = None):
         super().__init__(model_path, device)
         self.task_name = task_name
         self.classes = classes
@@ -56,6 +57,8 @@ class YOLOWorker(BaseVisionModel):
         self.track = track
         self._names = None
         self.image_size = image_size
+        self.iou = iou
+        self.max_det = max_det
         self.registration_name = registration_name or task_name
         self.load_error = None
 
@@ -65,12 +68,15 @@ class YOLOWorker(BaseVisionModel):
     def load(self):
         self.load_error = None
         path = Path(self.model_path)
-        expected_sha256 = DEFAULT_YOLO_SHA256.get(path.name.lower())
+        expected_sha256 = expected_yolo_sha256(path.name)
         if expected_sha256 is not None and path.parent.resolve() == WEIGHTS_DIR.resolve():
             try:
                 verify_checkpoint(path, expected_sha256)
             except (OSError, ValueError) as exc:
-                self.load_error = f"Could not verify the default model checkpoint {path.name}"
+                if path.name.lower() in DEFAULT_YOLO_SHA256:
+                    self.load_error = f"Could not verify the default model checkpoint {path.name}"
+                else:
+                    self.load_error = f"Could not verify the model checkpoint {path.name}. {exc}"
                 logger.warning("%s: %s", self.load_error, exc)
                 return False
         if self.track:
@@ -104,15 +110,21 @@ class YOLOWorker(BaseVisionModel):
         # `track` assigns persistent ids via ByteTrack, so the same pedestrian keeps
         # the same id between frames. Without it every id is positional and nothing
         # downstream can derive velocity or hold a track together.
-        size = {} if self.image_size is None else {"imgsz": self.image_size}
+        options = {}
+        if self.image_size is not None:
+            options["imgsz"] = self.image_size
+        if self.iou is not None:
+            options["iou"] = self.iou
+        if self.max_det is not None:
+            options["max_det"] = self.max_det
         if self.track:
             results = self.model.track(
                 frame, classes=self.classes, conf=self.conf,
-                tracker="bytetrack.yaml", persist=True, verbose=False, device=self.device, **size,
+                tracker="bytetrack.yaml", persist=True, verbose=False, device=self.device, **options,
             )
         else:
             results = self.model(frame, classes=self.classes, conf=self.conf,
-                                 verbose=False, device=self.device, **size)
+                                 verbose=False, device=self.device, **options)
 
         if self._names is None:
             self._names = self.model.names or {}
@@ -158,6 +170,15 @@ class YOLOWorker(BaseVisionModel):
         predictor = getattr(self.model, "predictor", None)
         for tracker in getattr(predictor, "trackers", ()):
             tracker.reset()
+
+    def unload(self):
+        """Release loaded model weights and reclaim GPU memory."""
+        def _release():
+            self.model = None
+            self.loaded = False
+            self._names = None
+
+        model_manager.unload_model(self.registration_name, _release)
 
 
 # VLM WORKER (SmolVLM2 2.2B via llama-cpp-python)

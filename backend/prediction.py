@@ -37,9 +37,10 @@ from .models import (
     Agent, Point, PredictionSnapshot, HazardZone, ZoneDensity,
     RerouteRecommendation, FruinLoS, AlertSeverity
 )
-from .density import DensityAnalyzer, classify_fruin, local_density
+from .density import DensityAnalyzer, classify_fruin, local_density, local_density_batch
 from .pathfinding import a_star_search
 from .rng import Rng
+from .sim_device import resolve_sim_device
 
 
 # Density (people/m²) at which a zone counts as a "pile-up": Fruin LoS F begins here
@@ -65,11 +66,14 @@ class PredictionEngine:
     clone forward to project density distributions 15-30 minutes into the future.
     """
 
-    def __init__(self, width: int, height: int, rng: Rng = None):
+    def __init__(self, width: int, height: int, rng: Rng = None, *, device: str | None = None):
         self.width = width
         self.height = height
         self.rng = rng or Rng()
-        self.density_analyzer = DensityAnalyzer(width, height, local_radius=1)
+        self.device = resolve_sim_device(device)
+        self.density_analyzer = DensityAnalyzer(
+            width, height, local_radius=1, device=self.device
+        )
 
         # Forecast configuration
         self.horizon_minutes = 15
@@ -624,9 +628,8 @@ class PredictionEngine:
             if not grids:
                 continue
 
-            peak = np.zeros((h, w), dtype=np.float64)
-            for _t, g in grids:
-                np.maximum(peak, local_density(g), out=peak)
+            lms = local_density_batch([g for _t, g in grids], device=self.device)
+            peak = np.max(lms, axis=0)
             exceed_hits += (peak >= PILEUP_DENSITY)
             final_grids.append(grids[-1][1])
 
@@ -733,23 +736,29 @@ class PredictionEngine:
         h, w = self.height, self.width
         eta = np.full((h, w), np.inf)
         peak = np.zeros((h, w))
-        for t, g in grids:
-            lm = local_density(g)
-            peak = np.maximum(peak, lm)
-            newly = (lm >= PILEUP_DENSITY) & np.isinf(eta)
-            eta[newly] = t
+        if grids:
+            lms = local_density_batch([g for _t, g in grids], device=self.device)
+            for (t, _g), lm in zip(grids, lms):
+                peak = np.maximum(peak, lm)
+                newly = (lm >= PILEUP_DENSITY) & np.isinf(eta)
+                eta[newly] = t
         self.forecast_eta, self.forecast_peak = eta, peak
         self.forecast_made_at = sim_time_sec
 
     def early_warnings(self, raw_density: np.ndarray, sim_time_sec: float,
                        limit: int = 8, cluster_radius: float = 4.0,
-                       *, walkable: Optional[np.ndarray] = None) -> list:
+                       *, walkable: Optional[np.ndarray] = None,
+                       local_smoothed: Optional[np.ndarray] = None) -> list:
         """
         Zones expected to pile up (>= PILEUP_DENSITY) within the forecast horizon, soonest
         first. Zones already there report eta_sec = 0. Nearby cells are merged so one
         crowd shows as one warning instead of dozens.
         """
-        live_lm = local_density(raw_density)
+        live_lm = (
+            local_smoothed
+            if local_smoothed is not None
+            else local_density(raw_density, device=self.device)
+        )
         if self.forecast_eta is None:
             eta = np.full(raw_density.shape, np.inf)
             peak = live_lm.copy()

@@ -21,6 +21,14 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from backend.model_checkpoints import (
+    CROWD_MODEL_SPECS,
+    CROWDHUMAN_WEIGHTS,
+    crowd_worker_options,
+    get_crowd_model_spec,
+)
+
 DEFAULT_WEIGHTS = ROOT / "weights" / "yolov8n.pt"
 
 
@@ -246,7 +254,9 @@ def measure_inference(path, frames, mode, torch, *, device, image=None, video=No
     from backend.vision.models import YOLOWorker
 
     tracking = mode == "track"
-    worker = YOLOWorker(str(path), "edge_readiness", classes=[0], track=tracking, device=device)
+    worker = YOLOWorker(
+        str(path), "edge_readiness", classes=[0], track=tracking, device=device, **crowd_worker_options(path)
+    )
     start = time.perf_counter()
     if not worker.load():
         raise RuntimeError(worker.load_error or "person detector could not load local weights")
@@ -317,6 +327,8 @@ def collect_report(weights, inference, frames, *, device="auto", require_cuda=Fa
         "person": inspect_checkpoint(weights),
         "traffic": inspect_checkpoint(ROOT / "weights" / "yolov8s.pt"),
     }
+    if CROWDHUMAN_WEIGHTS.is_file() or weights.name.lower() == CROWDHUMAN_WEIGHTS.name.lower():
+        checkpoints["crowdhuman"] = inspect_checkpoint(CROWDHUMAN_WEIGHTS)
     measurement = {"status": "not_requested"}
     test_input = image if image is not None else video
     test_asset = inspect_checkpoint(test_input) if test_input is not None else None
@@ -365,7 +377,13 @@ def parse_device(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="local person checkpoint")
+    detector = parser.add_mutually_exclusive_group()
+    detector.add_argument("--weights", type=Path, help="local person checkpoint")
+    detector.add_argument(
+        "--crowd-model",
+        choices=tuple(CROWD_MODEL_SPECS),
+        help="built-in crowd detector profile (default: yolov8n, crowdhuman: YOLO26n-P2 full-body)",
+    )
     parser.add_argument("--inference", choices=("detect", "track"), help="time the requested worker mode")
     parser.add_argument("--frames", type=int, default=5, help="number of frames to time after warmup")
     parser.add_argument("--device", type=parse_device, default="auto",
@@ -381,7 +399,13 @@ def main(argv=None):
         parser.error("--image and --video require --inference")
     if args.device == "cpu" and args.require_cuda:
         parser.error("--require-cuda cannot be used with --device cpu")
-    weights = args.weights.resolve()
+    if args.weights is not None:
+        selected_weights = args.weights
+    elif args.crowd_model is not None:
+        selected_weights = get_crowd_model_spec(args.crowd_model, weights_dir=ROOT / "weights")["path"]
+    else:
+        selected_weights = DEFAULT_WEIGHTS
+    weights = selected_weights.resolve()
     if weights.suffix.lower() != ".pt":
         parser.error("--weights must be a local .pt checkpoint")
 

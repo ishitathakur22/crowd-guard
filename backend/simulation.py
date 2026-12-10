@@ -7,6 +7,7 @@ import os
 import json
 import threading
 import time
+from time import perf_counter
 from collections import deque
 from dataclasses import dataclass, replace
 from math import isfinite
@@ -30,6 +31,7 @@ from .autopilot import Autopilot
 from .rng import Rng, seed_from_env
 from .observations import ObservationFrame, covered_people, namespaced_track_id, rasterize_coverage
 from .camera_tracks import CameraTrackAssociator, TrackSample
+from .sim_device import resolve_sim_device, sim_device_status
 
 
 # Simulated seconds advanced by one engine tick. The physics integrator runs at
@@ -61,7 +63,8 @@ class SimulationEngine:
     def __init__(self, width: int = 40, height: int = 30, seed: Optional[int] = None,
                  *, venue=None, measured_arrivals=None, shadow_mode: bool = False,
                  observation_max_age_sec: float = OBSERVATION_MAX_AGE_SEC,
-                 sfm_parameters: Optional[SFMParameters] = None):
+                 sfm_parameters: Optional[SFMParameters] = None,
+                 device: Optional[str] = None):
         if not isfinite(observation_max_age_sec) or observation_max_age_sec <= 0:
             raise ValueError("Observation age limit must be finite and positive")
         if venue is not None:
@@ -70,6 +73,8 @@ class SimulationEngine:
         self.height = height
         self.venue = venue
         self.measured_arrivals = measured_arrivals
+        self.device = resolve_sim_device(device)
+        self._last_density_ms: float = 0.0
         # One seed decides the whole run: arrivals, spawn jitter, demographic
         # draws, gate selection and the physics separation all come from
         # substreams derived from it. Without this two runs are incomparable and
@@ -124,19 +129,22 @@ class SimulationEngine:
         self.sfm_parameters = sfm_parameters
         self.sfm = SocialForceModel(dt=0.1, rng=self.rng.derive("sfm"),
                                     grid_width=width, grid_height=height,
-                                    parameters=sfm_parameters or DEFAULT_SFM)
+                                    parameters=sfm_parameters or DEFAULT_SFM,
+                                    device=self.device)
         self.physics_substeps = max(1, int(round(TICK_DURATION_SEC / self.sfm.dt)))
         self.walls_cache = self._get_walls()
         
         # Density analyzer
-        self.density_analyzer = DensityAnalyzer(width, height, local_radius=1)
+        self.density_analyzer = DensityAnalyzer(width, height, local_radius=1, device=self.device)
         self.zone_densities: List[ZoneDensity] = []
         self.hazard_zones: List[HazardZone] = []
         self.density_heatmap: List[List[float]] = []
         self.flow_vectors: List[Dict] = []
         
         # Prediction engine
-        self.prediction_engine = PredictionEngine(width, height, rng=self.rng.derive("predict"))
+        self.prediction_engine = PredictionEngine(
+            width, height, rng=self.rng.derive("predict"), device=self.device
+        )
         self.predictions: List[PredictionSnapshot] = []
         self.forecast_source = None
         self.forecast_observation = None
@@ -830,9 +838,10 @@ class SimulationEngine:
         # arrivals are paused.
         self._admit_arrivals(arrivals, measured)
 
-        # 1. Update positions using Social Force Model
-        for _ in range(self.physics_substeps):
-            self.sfm.update_positions(self.agents, self.walls_cache, self.real_agents)
+        # 1. Update positions using Social Force Model (resident across substeps on CUDA)
+        self.sfm.step_substeps(
+            self.agents, self.walls_cache, self.real_agents, substeps=self.physics_substeps
+        )
         
         # 2. Check path progress and goals
         for agent in self.agents:
@@ -867,19 +876,29 @@ class SimulationEngine:
         self.agents = [a for a in self.agents if a.status != "arrived"]
         
         # 3. Density analysis
+        t_den0 = perf_counter()
         walkable = np.asarray(self.grid) != CellType.WALL.value
         raw_density = self.combined_density(walkable)
-        self.density_heatmap = self.density_analyzer.heatmap_from_density(raw_density)
+        local_density_grid, self.density_heatmap = self.density_analyzer.compute_local_and_heatmap(
+            raw_density
+        )
         self.flow_vectors = [
             {**vector, "source": "simulation"}
             for vector in self.density_analyzer.get_flow_vectors_for_viz(self.agents)
             if self._coverage is None or not self._coverage[vector["y"], vector["x"]]
         ]
-        self.zone_densities = self.density_analyzer.classify_zones(raw_density)
-        self.density_analyzer.update_history(raw_density)
-        
+        self.zone_densities = self.density_analyzer.classify_zones(
+            raw_density, local_smoothed=local_density_grid
+        )
+        self.density_analyzer.update_history(
+            raw_density, local_smoothed=local_density_grid
+        )
+        self._last_density_ms = (perf_counter() - t_den0) * 1000.0
+
         # 4. Detect bottlenecks & hazards
-        self.hazard_zones = self.density_analyzer.detect_hazards(raw_density)
+        self.hazard_zones = self.density_analyzer.detect_hazards(
+            raw_density, local_smoothed=local_density_grid
+        )
         self.bottlenecks = [
             Point(x=float(hz.cell_x), y=float(hz.cell_y)) 
             for hz in self.hazard_zones 
@@ -940,7 +959,10 @@ class SimulationEngine:
 
         # 10. Early warnings: zones the forecast expects to pile up in the next 15 minutes
         self.forecast_warnings = self._enrich_warnings(
-            self.prediction_engine.early_warnings(raw_density, forecast_clock, walkable=walkable)
+            self.prediction_engine.early_warnings(
+                raw_density, forecast_clock, walkable=walkable,
+                local_smoothed=local_density_grid,
+            )
         )
 
         # 11. Autopilot: apply recommendations nobody has acted on within the response window
@@ -1452,3 +1474,21 @@ class SimulationEngine:
 
     def get_heatmap_data(self) -> dict:
         return self.get_snapshot_pair()[1]
+
+    def device_status(self) -> dict:
+        """Return simulation compute device, VRAM allocation, and step timings."""
+        return sim_device_status(
+            self.device,
+            active_kernels=(
+                "sfm_substeps",
+                "density_grid",
+                "flow_vectors",
+                "local_density_batch",
+            ),
+            extra={
+                "last_physics_ms": round(self.sfm.last_step_ms, 2),
+                "last_density_ms": round(self._last_density_ms, 2),
+                "gpu_agent_capacity": self.sfm._gpu_capacity,
+                "active_agents": len(self.agents),
+            },
+        )

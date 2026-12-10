@@ -2,14 +2,15 @@
 setlocal
 cd /d "%~dp0"
 set "CROWD_VISION_DEVICE=cpu"
-echo Starting Crowd Guard with CPU detection...
+set "CROWD_SIM_DEVICE=cpu"
+echo Starting Crowd Guard with CPU detection and CPU simulation...
 
 if not exist ".venv\Scripts\python.exe" (
     echo Please run setup.bat first!
     exit /b 1
 )
 
-echo   YOLO and ByteTrack use the CPU. Optional SmolVLM2 uses its setup device.
+echo   YOLO, ByteTrack, and crowd physics simulation use the CPU. Optional SmolVLM2 uses its setup device.
 echo   Dashboard: http://localhost:8001/static/index.html
 echo.
 

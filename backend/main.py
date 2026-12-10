@@ -41,6 +41,7 @@ MAX_SCAN_FILES = 1_000
 
 ENABLE_VISION_ENV = os.environ.get("ENABLE_VISION", "1").strip().lower()
 ENABLE_VISION = ENABLE_VISION_ENV not in ("0", "false", "no")
+CROWD_MODEL_MODE = os.environ.get("CROWDGUARD_CROWD_MODEL", "default").strip().lower() or "default"
 CAMERA_REGISTRY_PATH = os.environ.get("CROWDGUARD_CAMERA_REGISTRY") if ENABLE_VISION else None
 PILOT_MODELS_PATH = os.environ.get("CROWDGUARD_PILOT_MODELS") if ENABLE_VISION else None
 PILOT_ZONES_PATH = os.environ.get("CROWDGUARD_PILOT_ZONES") if PILOT_MODELS_PATH else None
@@ -162,6 +163,7 @@ elif ENABLE_VISION:
             grid_width=sim_engine.width,
             grid_height=sim_engine.height,
             calibration_path=os.environ.get("CROWDGUARD_CALIBRATION_PATH"),
+            crowd_model=CROWD_MODEL_MODE,
             surveillance_weights=SURVEILLANCE_WEIGHTS if SURVEILLANCE_WEIGHTS.is_file() else None,
             metric_depth_config=os.environ.get("CROWDGUARD_METRIC_DEPTH_CONFIG") or None,
             metric_depth_mode=os.environ.get("CROWDGUARD_METRIC_DEPTH_MODE", "compare"),
@@ -715,6 +717,39 @@ async def rollback_pilot_model(request: PilotModelRollback):
     return await _change_pilot_model(request.task)
 
 
+class CrowdModelSelection(BaseModel):
+    mode: Literal["default", "crowdhuman"]
+
+
+@app.get("/api/vision/crowd-model")
+async def get_crowd_model():
+    """Return the active primary crowd detector mode and available built-in checkpoints."""
+    _require_local_vision()
+    if not ENABLE_VISION or vision_pipeline is None:
+        return DISABLED_VISION_MSG
+    return vision_pipeline.crowd_model_status()
+
+
+@app.post("/api/vision/crowd-model")
+async def set_crowd_model(request: CrowdModelSelection):
+    """Switch the primary crowd detector mode while local capture is stopped."""
+    global latest_vision_update
+    _require_local_vision()
+    if not ENABLE_VISION or vision_pipeline is None:
+        return DISABLED_VISION_MSG
+    async with vision_lock:
+        if vision_task is not None and not vision_task.done():
+            raise HTTPException(status_code=409, detail="Stop the capture or replay before changing the crowd detector")
+        try:
+            status = await asyncio.to_thread(vision_pipeline.set_crowd_model, request.mode)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        from .vision.model_manager import model_manager
+
+        latest_vision_update = {"stream_status": "idle", "fps": 0, "crowd_model": status["mode"]}
+        return {"status": "selected", **status, "model_manager": model_manager.get_status()}
+
+
 @app.post("/api/vision/start")
 async def start_vision_pipeline(request: CameraStartRequest | None = None):
     """Start the real-time AI vision pipeline (webcam)."""
@@ -953,6 +988,7 @@ async def vision_status():
         "total_frames": vision_pipeline.total_frames,
         "capture_health": vision_pipeline.capture_health(),
         "vlm_analysis": vision_pipeline.last_vlm_analysis,
+        "crowd_model": vision_pipeline.crowd_model_status() if hasattr(vision_pipeline, "crowd_model_status") else None,
         "pilot_models": latest_vision_update.get("pilot_models"),
         "pilot_replay": latest_vision_update.get("pilot_replay"),
         "model_manager": mm_status,
@@ -1045,6 +1081,11 @@ async def get_predictions_endpoint():
         "forecast_source": state.get("forecast_source"),
         "forecast_observation": state.get("forecast_observation"),
     }
+
+
+@app.get("/api/simulation/device")
+async def get_simulation_device_endpoint():
+    return sim_engine.device_status()
 
 class GateControlRequest(BaseModel):
     gate_id: str = Field(min_length=1, max_length=200)

@@ -7,7 +7,7 @@ calculates flow rates for corridor segments.
 """
 
 import numpy as np
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple, Optional, Sequence
 from collections import defaultdict
 from .models import (
     Agent, Point, FruinLoS, ZoneDensity, HazardZone, 
@@ -17,6 +17,7 @@ import time
 import uuid
 
 from .rust_sim import native_simulation
+from .sim_device import get_torch, is_cuda_device, resolve_sim_device
 
 
 # Simulated seconds advanced per density-history sample. Must match
@@ -48,7 +49,55 @@ LOS_SEVERITY = {
 }
 
 
-def local_density(field, radius: int = 1):
+def local_density_batch(
+    fields: Sequence[np.ndarray] | np.ndarray,
+    radius: int = 1,
+    *,
+    device: str | None = None,
+) -> np.ndarray:
+    """
+    Compute `local_density` over a batch of `(B, H, W)` grids in one pass.
+
+    When CUDA is enabled, runs a single float64 `F.conv2d` box filter over the
+    entire stack on GPU; otherwise falls back to CPU NumPy / native extension.
+    """
+    arr = np.asarray(fields, dtype=np.float64)
+    if arr.ndim == 2:
+        arr = arr[None, :, :]
+    if arr.shape[0] == 0:
+        return arr.copy()
+    r = int(radius)
+    if r <= 0:
+        return arr.copy()
+
+    resolved = resolve_sim_device(device)
+    native = native_simulation()
+    if is_cuda_device(resolved):
+        torch = get_torch()
+        if torch is not None:
+            import torch.nn.functional as F
+
+            dev = torch.device(resolved)
+            size = 2 * r + 1
+            t = torch.from_numpy(np.ascontiguousarray(arr)).to(dev).unsqueeze(1)
+            kernel = torch.ones((1, 1, size, size), dtype=torch.float64, device=dev)
+            pooled = F.conv2d(t, kernel, padding=r) / float(size * size)
+            return pooled.squeeze(1).cpu().numpy()
+
+    if native is not None:
+        return np.stack([native.local_density(g, r) for g in arr], axis=0)
+
+    b, h, w = arr.shape
+    padded = np.pad(arr, ((0, 0), (r, r), (r, r)), mode="constant", constant_values=0.0)
+    size = 2 * r + 1
+    total = np.zeros_like(arr)
+    for dy in range(size):
+        for dx in range(size):
+            total += padded[:, dy:dy + h, dx:dx + w]
+    return total / float(size * size)
+
+
+def local_density(field, radius: int = 1, *, device: str | None = None):
     """
     The single measure of local density, in people/m2.
 
@@ -68,12 +117,14 @@ def local_density(field, radius: int = 1):
     showed two different numbers on the same dashboard - and a threshold applied to
     one was meaningless when compared against the other.
     """
-    import numpy as np
-
     field = np.asarray(field, dtype=np.float64)
     r = int(radius)
     if r <= 0:
         return field
+    if device is not None:
+        resolved = resolve_sim_device(device)
+        if is_cuda_device(resolved):
+            return local_density_batch(field[None, :, :], r, device=resolved)[0]
     native = native_simulation()
     if native is not None:
         return native.local_density(field, r)
@@ -104,15 +155,20 @@ class DensityAnalyzer:
     and classifies each cell by Fruin's Level-of-Service.
     """
     
+    _SCATTER_CHUNK = 2048
+
     def __init__(self, width: int, height: int, kernel_radius: int = 2,
-                 local_radius: Optional[int] = None):
+                 local_radius: Optional[int] = None, *, device: str | None = None):
         self.width = width
         self.height = height
         self.kernel_radius = kernel_radius
         self.local_radius = kernel_radius if local_radius is None else local_radius
+        self.device = resolve_sim_device(device)
+        self.use_gpu = is_cuda_device(self.device)
         
         # Pre-compute Gaussian kernel for smoothing
         self.kernel = self._build_gaussian_kernel(kernel_radius, sigma=1.0)
+        self._init_gpu_buffers()
         
         # Density history for trend analysis (rolling window)
         self.density_history: List[np.ndarray] = []
@@ -121,6 +177,63 @@ class DensityAnalyzer:
         # Alert deduplication
         self.active_alerts: Dict[str, AlertEvent] = {}
         self.alert_cooldown: Dict[str, float] = {}
+
+    def _init_gpu_buffers(self) -> None:
+        """Allocate persistent Gaussian/box kernels & cell map in VRAM."""
+        self._gpu_kernel_row = None
+        self._gpu_kernel_col = None
+        self._gpu_local_kernels: Dict[int, object] = {}
+        self._gpu_cells = None
+        if not self.use_gpu:
+            return
+        torch = get_torch()
+        if torch is None:
+            self.use_gpu = False
+            return
+        dev = torch.device(self.device)
+        kr = self.kernel_radius
+        if kr > 0:
+            centre = float(self.kernel[kr][kr])
+            if centre > 0:
+                k1d = np.ascontiguousarray(self.kernel[kr] / np.sqrt(centre), dtype=np.float64)
+                k1d_t = torch.from_numpy(k1d).to(dev)
+                self._gpu_kernel_row = k1d_t.view(1, 1, 1, 2 * kr + 1)
+                self._gpu_kernel_col = k1d_t.view(1, 1, 2 * kr + 1, 1)
+        if self.local_radius > 0:
+            size = 2 * self.local_radius + 1
+            self._gpu_local_kernels[self.local_radius] = torch.ones(
+                (1, 1, size, size), dtype=torch.float64, device=dev
+            )
+        self._gpu_cells = torch.arange(self.width * self.height, dtype=torch.int64, device=dev)
+
+    def _get_gpu_box_kernel(self, radius: int):
+        kernel = self._gpu_local_kernels.get(radius)
+        if kernel is None:
+            torch = get_torch()
+            size = 2 * radius + 1
+            kernel = torch.ones(
+                (1, 1, size, size), dtype=torch.float64, device=torch.device(self.device)
+            )
+            self._gpu_local_kernels[radius] = kernel
+        return kernel
+
+    def _collect_active_cells(self, agents: List[Agent], include_vel: bool = False):
+        """Extract in-bounds active agent linear cell indices (and optional velocities)."""
+        cells = []
+        vels = [] if include_vel else None
+        w, h = self.width, self.height
+        for agent in agents:
+            if agent.status == "arrived":
+                continue
+            cx = int(agent.pos.x)
+            cy = int(agent.pos.y)
+            if 0 <= cx < w and 0 <= cy < h:
+                cells.append(cy * w + cx)
+                if include_vel:
+                    vels.append((agent.vel.x, agent.vel.y))
+        return np.asarray(cells, dtype=np.int64), (
+            np.asarray(vels, dtype=np.float64) if include_vel else None
+        )
         
     def _build_gaussian_kernel(self, radius: int, sigma: float) -> np.ndarray:
         """Build a 2D Gaussian kernel for density smoothing."""
@@ -134,6 +247,22 @@ class DensityAnalyzer:
     
     def compute_raw_density(self, agents: List[Agent]) -> np.ndarray:
         """Compute raw per-cell agent count density grid."""
+        if self.use_gpu:
+            torch = get_torch()
+            if torch is not None and agents:
+                cells_np, _ = self._collect_active_cells(agents, include_vel=False)
+                if cells_np.size == 0:
+                    return np.zeros((self.height, self.width), dtype=np.float64)
+                dev = torch.device(self.device)
+                cell_t = torch.from_numpy(cells_np).to(dev)
+                out = torch.zeros(self.height * self.width, dtype=torch.float64, device=dev)
+                for s in range(0, cells_np.size, self._SCATTER_CHUNK):
+                    e = min(s + self._SCATTER_CHUNK, cells_np.size)
+                    # Deterministic cell indicator sum (avoids CUDA atomicAdd variance)
+                    one_hot = self._gpu_cells[:, None] == cell_t[None, s:e]
+                    out += one_hot.to(torch.float64).sum(dim=1)
+                return out.view(self.height, self.width).cpu().numpy()
+
         density = np.zeros((self.height, self.width), dtype=np.float64)
         
         for agent in agents:
@@ -148,7 +277,30 @@ class DensityAnalyzer:
     
     def local_density(self, raw_density: np.ndarray, radius: int = 1) -> np.ndarray:
         """Local density in people/m2 for every cell. See the module-level helper."""
+        if self.use_gpu:
+            r = int(radius)
+            field = np.asarray(raw_density, dtype=np.float64)
+            if r <= 0:
+                return field
+            torch = get_torch()
+            if torch is not None:
+                import torch.nn.functional as F
+
+                dev = torch.device(self.device)
+                t = torch.from_numpy(np.ascontiguousarray(field)).to(dev).view(1, 1, *field.shape)
+                kernel = self._get_gpu_box_kernel(r)
+                size = 2 * r + 1
+                return (F.conv2d(t, kernel, padding=r) / float(size * size)).squeeze(0).squeeze(0).cpu().numpy()
         return local_density(raw_density, radius)
+
+    def _smoothed_density_gpu(self, t):
+        import torch.nn.functional as F
+
+        kr = self.kernel_radius
+        if kr <= 0 or self._gpu_kernel_row is None:
+            return t
+        horiz = F.conv2d(t, self._gpu_kernel_row, padding=(0, kr))
+        return F.conv2d(horiz, self._gpu_kernel_col, padding=(kr, 0))
 
     def compute_smoothed_density(self, raw_density: np.ndarray) -> np.ndarray:
         """
@@ -169,6 +321,13 @@ class DensityAnalyzer:
         kr = self.kernel_radius
         if kr <= 0:
             return field.copy()
+
+        if self.use_gpu and self._gpu_kernel_row is not None:
+            torch = get_torch()
+            if torch is not None:
+                dev = torch.device(self.device)
+                t = torch.from_numpy(np.ascontiguousarray(field)).to(dev).view(1, 1, h, w)
+                return self._smoothed_density_gpu(t).squeeze(0).squeeze(0).cpu().numpy()
 
         # The 2-D kernel is an outer product, so recover the 1-D factor from any row
         # and normalise it. Taking the square root of the centre keeps relative
@@ -192,12 +351,64 @@ class DensityAnalyzer:
             smoothed += k * pad_y[i:i + h, :]
 
         return smoothed
+
+    def compute_local_and_heatmap(
+        self, raw_density: np.ndarray
+    ) -> Tuple[np.ndarray, List[List[float]]]:
+        """
+        Compute both local density (for Fruin/hazards/history) and smoothed heatmap
+        from `raw_density` in one GPU upload when running on CUDA.
+        """
+        field = np.asarray(raw_density, dtype=np.float64)
+        if self.use_gpu:
+            torch = get_torch()
+            if torch is not None:
+                import torch.nn.functional as F
+
+                dev = torch.device(self.device)
+                t = torch.from_numpy(np.ascontiguousarray(field)).to(dev).view(1, 1, *field.shape)
+                smoothed_t = self._smoothed_density_gpu(t).squeeze(0).squeeze(0)
+                heatmap_arr = torch.round(smoothed_t.clamp(0.0, 5.0), decimals=3).cpu().numpy()
+
+                lr = int(self.local_radius)
+                if lr <= 0:
+                    local_arr = field.copy()
+                else:
+                    kernel = self._get_gpu_box_kernel(lr)
+                    size = 2 * lr + 1
+                    local_arr = (
+                        F.conv2d(t, kernel, padding=lr) / float(size * size)
+                    ).squeeze(0).squeeze(0).cpu().numpy()
+                return local_arr, heatmap_arr.tolist()
+
+        return self.local_density(field, self.local_radius), self.heatmap_from_density(field)
     
     def compute_flow_vectors(self, agents: List[Agent]) -> np.ndarray:
         """
         Compute per-cell average velocity vectors for flow visualization.
         Returns (height, width, 2) array with [vx, vy] per cell.
         """
+        if self.use_gpu:
+            torch = get_torch()
+            if torch is not None and agents:
+                cells_np, vels_np = self._collect_active_cells(agents, include_vel=True)
+                if cells_np.size == 0:
+                    return np.zeros((self.height, self.width, 2), dtype=np.float64)
+                dev = torch.device(self.device)
+                cell_t = torch.from_numpy(cells_np).to(dev)
+                vel_t = torch.from_numpy(vels_np).to(dev)
+                n_cells = self.height * self.width
+                vel_sum = torch.zeros((n_cells, 2), dtype=torch.float64, device=dev)
+                counts = torch.zeros(n_cells, dtype=torch.float64, device=dev)
+                for s in range(0, cells_np.size, self._SCATTER_CHUNK):
+                    e = min(s + self._SCATTER_CHUNK, cells_np.size)
+                    one_hot = (self._gpu_cells[:, None] == cell_t[None, s:e]).to(torch.float64)
+                    vel_sum += one_hot @ vel_t[s:e]
+                    counts += one_hot.sum(dim=1)
+                mask = counts > 0
+                vel_sum[mask] = vel_sum[mask] / counts[mask, None]
+                return vel_sum.view(self.height, self.width, 2).cpu().numpy()
+
         flow = np.zeros((self.height, self.width, 2), dtype=np.float64)
         counts = np.zeros((self.height, self.width), dtype=np.float64)
         
@@ -218,7 +429,11 @@ class DensityAnalyzer:
         
         return flow
     
-    def classify_zones(self, raw_density: np.ndarray) -> List[ZoneDensity]:
+    def classify_zones(
+        self,
+        raw_density: np.ndarray,
+        local_smoothed: Optional[np.ndarray] = None,
+    ) -> List[ZoneDensity]:
         """
         Classify every non-zero cell by Fruin LoS.
 
@@ -227,7 +442,11 @@ class DensityAnalyzer:
         actually hold someone are emitted, so the payload stays bounded.
         """
         zones = []
-        smoothed = local_density(raw_density, self.local_radius)
+        smoothed = (
+            local_smoothed
+            if local_smoothed is not None
+            else self.local_density(raw_density, self.local_radius)
+        )
 
         ys, xs = np.nonzero(raw_density > 0)
         for y, x in zip(ys.tolist(), xs.tolist()):
@@ -247,7 +466,8 @@ class DensityAnalyzer:
     def detect_hazards(
         self, 
         raw_density: np.ndarray, 
-        predicted_density: Optional[np.ndarray] = None
+        predicted_density: Optional[np.ndarray] = None,
+        local_smoothed: Optional[np.ndarray] = None,
     ) -> List[HazardZone]:
         """
         Detect hazard zones where density exceeds LoS D threshold.
@@ -257,9 +477,13 @@ class DensityAnalyzer:
 
         # Same measure as `classify_zones`, so a hazard and a zone label never
         # disagree about how crowded the same cell is.
-        current = local_density(raw_density, self.local_radius)
+        current = (
+            local_smoothed
+            if local_smoothed is not None
+            else self.local_density(raw_density, self.local_radius)
+        )
         if predicted_density is not None:
-            predicted = local_density(predicted_density, self.local_radius)
+            predicted = self.local_density(predicted_density, self.local_radius)
         else:
             predicted = current
 
@@ -335,7 +559,11 @@ class DensityAnalyzer:
             
         return new_alerts
     
-    def update_history(self, raw_density: np.ndarray):
+    def update_history(
+        self,
+        raw_density: np.ndarray,
+        local_smoothed: Optional[np.ndarray] = None,
+    ):
         """
         Store a density snapshot for trend analysis.
 
@@ -346,7 +574,12 @@ class DensityAnalyzer:
         trend and the time-to-choke describe a different quantity from the LoS label
         printed beside them.
         """
-        self.density_history.append(local_density(raw_density, self.local_radius))
+        snap = (
+            local_smoothed
+            if local_smoothed is not None
+            else self.local_density(raw_density, self.local_radius)
+        )
+        self.density_history.append(snap)
         if len(self.density_history) > self.history_max_len:
             self.density_history.pop(0)
     

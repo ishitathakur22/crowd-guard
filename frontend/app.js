@@ -1357,6 +1357,80 @@ canvas.addEventListener('mouseleave', () => {
 // ═══════════════════════════════════════════════════════════════════
 
 const visionCommandStatus = document.getElementById('vision-command-status');
+const crowdModelSelect = document.getElementById('vision-crowd-model');
+const crowdModelNote = document.getElementById('vision-crowd-model-note');
+let crowdModelState = null;
+
+function renderCrowdModelStatus(info) {
+    if (!info || !crowdModelSelect) return;
+    crowdModelState = info;
+    if (info.mode === 'default' || info.mode === 'crowdhuman') {
+        crowdModelSelect.value = info.mode;
+    }
+    crowdModelSelect.disabled = Boolean(info.running || info.pilot_override);
+    if (!crowdModelNote) return;
+    if (info.pilot_override) {
+        crowdModelNote.hidden = false;
+        crowdModelNote.textContent = 'Pilot detection model override is active.';
+        return;
+    }
+    const selected = (info.modes || []).find(item => item.mode === crowdModelSelect.value);
+    if (!selected) {
+        crowdModelNote.hidden = true;
+        crowdModelNote.textContent = '';
+        return;
+    }
+    crowdModelNote.hidden = false;
+    if (!selected.verified) {
+        crowdModelNote.textContent = selected.error || `${selected.filename} is unavailable.`;
+    } else if (selected.non_commercial) {
+        crowdModelNote.textContent = `${selected.architecture} · ${selected.image_size}px · max ${selected.max_det} · non-commercial (${selected.license}).`;
+    } else {
+        crowdModelNote.textContent = `${selected.architecture} · standard person detector.`;
+    }
+}
+
+async function refreshCrowdModel() {
+    if (!crowdModelSelect) return;
+    try {
+        const response = await fetch('/api/vision/crowd-model');
+        if (!response.ok) return;
+        const data = await response.json();
+        if (data.status === 'disabled') return;
+        renderCrowdModelStatus(data);
+    } catch (error) {
+        console.error('Crowd detector mode status unavailable', error);
+    }
+}
+
+crowdModelSelect?.addEventListener('change', async () => {
+    const mode = crowdModelSelect.value;
+    crowdModelSelect.disabled = true;
+    try {
+        const response = await fetch('/api/vision/crowd-model', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode }),
+        });
+        const data = await response.json();
+        if (!response.ok || data.status !== 'selected') {
+            visionCommandStatus.textContent = typeof data.detail === 'string'
+                ? data.detail : 'Could not change the crowd detector.';
+            await refreshCrowdModel();
+            return;
+        }
+        renderCrowdModelStatus(data);
+        updateVisionDashboard({ model_manager: data.model_manager, crowd_model: data.mode });
+        const selected = (data.modes || []).find(item => item.mode === data.mode);
+        visionCommandStatus.textContent = selected
+            ? `Crowd detector set to ${selected.label}.`
+            : 'Crowd detector updated.';
+    } catch (error) {
+        visionCommandStatus.textContent = 'Could not change the crowd detector.';
+        console.error(error);
+        await refreshCrowdModel();
+    }
+});
 
 function captureOptions(payload = {}) {
     const cameraId = cameraIdInput.value.trim();
@@ -1560,6 +1634,7 @@ for (const action of ['activate', 'rollback']) {
         await runVisionCommand(`${pilotRoute}/${action}`, captureOptions(payload), ['selected'],
             action === 'activate' ? 'Pilot model activated.' : 'Previous pilot model restored.');
         await refreshPilotModels();
+        await refreshCrowdModel();
     });
 }
 refreshPilotModels();
@@ -1665,6 +1740,14 @@ function updateMetricDepthStatus(depth, captureSource) {
 function updateVisionDashboard(data) {
     if (!data) return;
     updatePilotModelOutput(data);
+    if (crowdModelSelect) {
+        if (data.crowd_model === 'default' || data.crowd_model === 'crowdhuman') {
+            crowdModelSelect.value = data.crowd_model;
+        }
+        const activeCapture = ['connecting', 'streaming', 'stopping'].includes(data.stream_status);
+        const pilotDet = Boolean(pilotView?.models?.detection || crowdModelState?.pilot_override);
+        crowdModelSelect.disabled = activeCapture || pilotDet;
+    }
 
     const fpsEl = document.getElementById('vision-fps');
     const latencyEl = document.getElementById('vision-latency');
@@ -1728,6 +1811,7 @@ function updateVisionDashboard(data) {
     const vramStatusEl = document.getElementById('vision-vram-status');
 
     if (data.model_manager) {
+        hasVisionVramTelemetry = true;
         const mm = data.model_manager;
 
         if (modelEl && mm.models) {
@@ -1871,6 +1955,46 @@ function initEventSetup() {
     setInterval(refreshIngressReadout, 5000);  // rate follows the hourly curve as sim time advances
 }
 
+let hasVisionVramTelemetry = false;
+
+async function refreshSimDevice() {
+    const labelEl = document.getElementById('sim-device-label');
+    const barEl = document.getElementById('sim-vram-bar');
+    if (!labelEl) return;
+    try {
+        const res = await fetch('/api/simulation/device');
+        if (!res.ok) return;
+        const info = await res.json();
+        const isGpu = info.backend === 'pytorch_cuda' && info.vram_total_mb > 0;
+        if (isGpu) {
+            const gpuShort = (info.gpu_name || info.device || 'CUDA GPU')
+                .replace(/^NVIDIA GeForce\s+/i, '')
+                .replace(/\s+Laptop GPU$/i, '');
+            const physMs = Number.isFinite(info.last_physics_ms) ? info.last_physics_ms.toFixed(1) : '0.0';
+            labelEl.textContent = `${gpuShort} · VRAM ${Math.round(info.vram_reserved_mb)}/${Math.round(info.vram_total_mb)} MB · ${physMs}ms`;
+            labelEl.title = `${info.gpu_name || info.device} | Allocated ${info.vram_allocated_mb} MB | Reserved ${info.vram_reserved_mb} MB | Density ${info.last_density_ms}ms | Kernels: ${(info.active_kernels || []).join(', ')}`;
+            if (barEl) {
+                const pct = Math.min(100, Math.max(2, Math.round((info.vram_reserved_mb / info.vram_total_mb) * 100)));
+                barEl.style.width = `${pct}%`;
+                barEl.style.backgroundColor = pct > 90 ? 'var(--los-critical)' : pct > 75 ? 'var(--los-d)' : 'var(--accent-cyan)';
+            }
+            if (!hasVisionVramTelemetry) {
+                const vramStatusEl = document.getElementById('vision-vram-status');
+                const vSpan = vramStatusEl?.querySelector('span');
+                const vBar = document.getElementById('vram-bar');
+                if (vSpan) vSpan.textContent = `VRAM (${Math.round(info.vram_reserved_mb)}MB / ${Math.round(info.vram_total_mb)}MB)`;
+                if (vBar) vBar.style.width = `${Math.min(100, Math.round((info.vram_reserved_mb / info.vram_total_mb) * 100))}%`;
+            }
+        } else {
+            labelEl.textContent = `Compute: CPU (${info.device || 'cpu'})`;
+            labelEl.title = 'PyTorch CUDA simulation inactive';
+            if (barEl) barEl.style.width = '0%';
+        }
+    } catch (_err) {
+        // Ignore transient poll errors while server restarts
+    }
+}
+
 async function checkConfig() {
     try {
         const res = await fetch('/api/config');
@@ -1881,6 +2005,8 @@ async function checkConfig() {
                 const pDetections = document.getElementById('panel-detections');
                 if (pVision) pVision.style.display = 'none';
                 if (pDetections) pDetections.style.display = 'none';
+            } else {
+                refreshCrowdModel();
             }
         }
     } catch (e) {
@@ -1893,6 +2019,8 @@ async function checkConfig() {
 // ═══════════════════════════════════════════════════════════════════
 
 checkConfig();
+refreshSimDevice();
+setInterval(refreshSimDevice, 2000);
 fetchApLog();
 initEventSetup();
 updateAllUI();

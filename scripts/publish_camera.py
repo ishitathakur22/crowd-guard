@@ -19,6 +19,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from backend.model_checkpoints import CROWD_MODEL_SPECS, get_crowd_model_spec
 from backend.publisher_health import PublisherDepthHealth
 
 DEFAULT_WEIGHTS = ROOT / "weights" / "yolov8n.pt"
@@ -256,7 +257,9 @@ def main():
     parser.add_argument("--calibration", type=Path, required=True)
     parser.add_argument("--source", type=camera_source, required=True)
     parser.add_argument("--server", required=True, help="HTTPS or loopback HTTP base URL of the observation server")
-    parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
+    detector = parser.add_mutually_exclusive_group()
+    detector.add_argument("--weights", type=Path)
+    detector.add_argument("--crowd-model", choices=tuple(CROWD_MODEL_SPECS))
     parser.add_argument("--metric-depth-config", type=Path, help="local, calibration-bound metric-depth configuration")
     parser.add_argument("--metric-depth-mode", choices=("compare", "screen", "fuse"), default="compare")
     parser.add_argument("--metric-depth-timeout-sec", type=float, default=0.15, help="screen/fuse deadline (0.01–1 second)")
@@ -265,11 +268,16 @@ def main():
     args = parser.parse_args()
     if args.metric_depth_config is None and (args.metric_depth_mode != "compare" or args.metric_depth_venue):
         parser.error("Metric-depth mode and venue settings require --metric-depth-config")
+    weights = (
+        args.weights if args.weights is not None
+        else get_crowd_model_spec(args.crowd_model, weights_dir=ROOT / "weights")["path"]
+        if args.crowd_model is not None else DEFAULT_WEIGHTS
+    )
 
     os.environ.setdefault("YOLO_AUTOINSTALL", "False")
     os.environ.setdefault("YOLO_OFFLINE", "True")
     try:
-        asyncio.run(publish_camera(args.source, args.calibration, args.weights, args.server,
+        asyncio.run(publish_camera(args.source, args.calibration, weights, args.server,
                                    os.environ.get("CROWDGUARD_VISION_TOKEN"),
                                    metric_depth_config=args.metric_depth_config,
                                    metric_depth_mode=args.metric_depth_mode,

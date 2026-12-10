@@ -1476,7 +1476,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 button:disabled,
-input:disabled {
+input:disabled,
+select:disabled {
     opacity: 0.5;
     cursor: not-allowed;
 }
