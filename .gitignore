@@ -5,16 +5,20 @@
 # Standalone trainer with its own Git repository.
 /LLM-Trainer-/
 
-# --- Python Bytecode & Caches -------------------------------------------------
+# --- Python Bytecode, Native Extensions & Caches -------------------------------
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.pyd
+*.dll
+*.dylib
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .pytype/
 .hypothesis/
+rust/*/target/
 
 # --- Virtual Environments & Env Files -----------------------------------------
 .venv/
@@ -44,6 +48,7 @@ weights/
 *.pt
 *.pth
 *.onnx
+*.engine
 *.bin
 *.gguf
 *.ggml
@@ -105,6 +110,10 @@ runs/
 *.log
 *.tmp
 *.temp
+*.bak
+*~
+junit*.xml
+.pytest_results*.xml
 
 # --- Jupyter Notebooks --------------------------------------------------------
 .ipynb_checkpoints/

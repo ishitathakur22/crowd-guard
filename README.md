@@ -18,7 +18,7 @@ CrowdGuard simulates pedestrian movement and forecasts crowd density. A local sh
 - [Usage](#usage)
 - [Testing & Benchmarks](#testing--benchmarks)
   - [Test Suite](#test-suite)
-  - [Per-Stage Latency Benchmark](#per-stage-latency-benchmark)
+  - [Per-Stage Latency & CUDA GPU Benchmarks](#per-stage-latency--cuda-gpu-benchmarks)
   - [Trajectory Recording & Forecast Accuracy](#trajectory-recording--forecast-accuracy)
 - [Deploy on Render](#deploy-on-render)
 - [Project Structure](#project-structure)
@@ -35,7 +35,7 @@ The public demo uses synthetic pedestrians, gate controls, and Autopilot with vi
 
 ## Architecture & Simulation Pipeline
 
-Each engine tick (`TICK_DURATION_SEC = 0.5` s) is driven by a monotonic wall-clock deadline loop in `backend/main.py` and executed on a worker thread, publishing an immutable state and heatmap snapshot for WebSocket clients.
+Each engine tick (`TICK_DURATION_SEC = 0.5` s) is driven by a monotonic wall-clock deadline loop in `backend/main.py` and executed on a worker thread, publishing an immutable state and heatmap snapshot for WebSocket clients. When a CUDA GPU is available (`CROWD_SIM_DEVICE=auto`), Social Force physics substeps and spatial density convolutions execute resident in GPU VRAM, falling back transparently to NumPy CPU on headless hosts.
 
 ```mermaid
 flowchart LR
@@ -53,18 +53,18 @@ flowchart LR
 
 ### Vision & AI (Local)
 
-- **Detection and tracking.** YOLOv8n (`default`) or optional dense-crowd full-body YOLO26n-P2 (`crowdhuman`, non-commercial `CC BY-NC 4.0`) paired with ByteTrack produce pedestrian foot positions. The traffic worker contributes to the camera preview. Calibrated observations carry capture time, camera ID, measured coverage and calibration revision.
+- **Detection and tracking.** Switchable primary crowd detector (`POST /api/vision/crowd-model` or `CROWDGUARD_CROWD_MODEL`): YOLOv8n (`default`) or dense-crowd full-body YOLO26n-P2 (`crowdhuman`, `640×640`, `max_det=300`, non-commercial `CC BY-NC 4.0`) paired with ByteTrack produce pedestrian foot positions. The traffic worker (`yolov8s.pt`) contributes to the camera preview, and checkpoints are SHA-256 verified before load (`backend/model_checkpoints.py`). Calibrated observations carry capture time, camera ID, measured coverage, and calibration revision.
 - **Optional metric depth.** A locally verified ONNX model compares depth-derived positions with homography for a calibrated camera. Shadow pilots can explicitly enable floor screening or position fusion. [Metric depth](docs/pilot-metric-depth.md)
 - **Observed density.** Fresh camera counts replace simulated counts in covered cells. The dashboard identifies camera and replay data, partial coverage and fallback when observations expire.
 - **Shadow pilot.** CrowdGuard publishes warnings and gate proposals for review. Camera-backed forecasts need independent venue measurements before operational use.
 
 ### Real-Time Physics, Density & Routing
-- **Vectorised Social Force Model (`backend/physics.py`):** Evaluates Helbing & Molnar forces over flat `(src, dst)` neighbour-pair arrays within `INTERACTION_CUTOFF = 3.0` m (calibrated with `B = 0.10`, lifting mean crowd walking speed from `0.423 m/s` to `0.995 m/s`; `11.5 ms/tick` at 200 agents vs. `313 ms` in the scalar loop, and `199.6 ms` full tick at 1,000 agents for `2.5×` real-time headroom) and verified to `1e-5` relative tolerance against the scalar reference (`backend/physics_scalar.py`).
-- **Unified Local Density & Fruin LoS (`backend/density.py`):** Zone classification, hazard detection, and forecast early warnings all share one `local_density(field, radius=1)` spatial mean (people/m²), preventing mismatched readings across dashboard panels, with per-second rise rates and Fruin Level-of-Service classification (LoS A–F + Critical).
+- **GPU-Accelerated & Vectorised Social Force Model (`backend/physics.py`, `backend/sim_device.py`):** Evaluates Helbing & Molnar forces over agent states and obstacles within `INTERACTION_CUTOFF = 3.0` m (calibrated with `B = 0.10`, lifting mean crowd walking speed from `0.423 m/s` to `0.995 m/s`) and verified to `1e-5` relative tolerance against `backend/physics_scalar.py`. On CUDA (`CROWD_SIM_DEVICE=auto`), `step_substeps()` transfers once per tick, executes all integration substeps GPU-resident in `float64` with deterministic tiled reductions (`2.57×` physics speedup at `500` agents, `7.71×` at `2,000` agents on RTX 4050, bit-identical across runs), and falls back seamlessly to vectorised NumPy CPU when PyTorch/CUDA is absent.
+- **Unified Local Density, CUDA Kernels & Telemetry (`backend/density.py`, `backend/main.py`):** Cell headcount scatter, average flow vectors, separable Gaussian heatmap smoothing, `local_density(field, radius=1)`, and batched forecast pooling `local_density_batch()` run deterministically on CUDA (`F.conv2d`) when enabled, keeping zone classification, hazard detection, and early warnings aligned in Fruin LoS A–F + Critical. Live device, kernel, and VRAM telemetry are served via `GET /api/simulation/device` and rendered in the **Crowd Metrics** panel.
 - **Density-Weighted A\* & Cached Flow Fields (`backend/pathfinding.py`):** Routes agents around congestion using $W_e = L_e \cdot [1 + \alpha (\rho_e / \rho_{\text{critical}})^\beta]$ ($\alpha = 2.0$, $\beta = 4.0$, $\rho_{\text{critical}} = 3.5$ p/m²) plus cached multi-source exit potential flow fields (`591 ms` → `1.15 ms` cached per tick at 200 agents; `6.84 ms` rebuild once per `REROUTE_COOLDOWN_TICKS = 10`, capped at `MAX_REROUTES_PER_TICK = 40`).
 
 ### Forecasting, Reproducibility & Automation
-- **15-Minute Continuum Forecasting (`backend/prediction.py`):** Uses a flux-conserving `continuum` advection model along an 8-connected exit potential with Weidmann speed-density scaling (`jam_density = 5.0` p/m², `PILEUP_DENSITY = 2.17` p/m²), cutting 15-min forecast cost from `~1,133 ms` to `181 ms` while eliminating particle deadlock. The legacy `particles` clone model remains selectable for benchmark comparisons.
+- **15-Minute Continuum Forecasting (`backend/prediction.py`):** Uses a flux-conserving `continuum` advection model along an 8-connected exit potential with Weidmann speed-density scaling (`jam_density = 5.0` p/m², `PILEUP_DENSITY = 2.17` p/m²), cutting 15-min forecast cost from `~1,133 ms` to `181 ms` while eliminating particle deadlock; ETA maps and ensemble runs batch spatial pooling through `local_density_batch()` on CUDA when available. The legacy `particles` clone model remains selectable for benchmark comparisons.
 - **Stochastic Poisson Arrivals (`backend/ingress.py`):** Injects future arrivals from measured pedestrian sensor curves (City of Melbourne CC BY 4.0 profiles for `gate`, `concourse`, and `food`) using a seeded Poisson process (measured variance/mean = `1.006`), enabling realistic arrival surges rather than zero-variance deterministic counts.
 - **Autopilot & Gate Diverts (`backend/autopilot.py`):** Automatically diverts gate arrivals if an operator does not respond within a configurable real-time window, backed by strict guard rails—acts only on imminent pile-ups (`<= 300s` ETA) that are already busy (`>= 1.08` p/m², LoS D+), caps diverts at `70%` (`DIVERT_DURATION_SEC = 120s`), never stacks diverts or closes/throttles gates, resets to OFF on restart, and persists an activity log (`backend/data/autopilot_log.jsonl`, up to 200 entries).
 - **Deterministic Seeded Engine (`backend/rng.py`):** Derives independent SHA-256 substreams (`sfm`, `predict`, `ingress`) from a single seed (`DEFAULT_SEED = 1337`, overridable via `CROWD_SEED`), making simulation runs and forecast accuracy checks reproducible.
@@ -76,8 +76,8 @@ flowchart LR
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Backend** | Python 3.12+, FastAPI (`0.165.0`), Uvicorn (`0.54.0`), WebSockets (`17.4`), NumPy (`2.5.5`), Pydantic (`2.14.4`) |
-| **AI & Vision** | PyTorch (`2.13.0`, CUDA 12.6 / CPU / MPS), `torchvision`, `ultralytics` (`8.4.219`, YOLOv8), `opencv-python`, `huggingface-hub`. VLM experiments require a separate `llama-cpp-python` installation. |
+| **Backend** | Python 3.12+, FastAPI (`0.165.0`), Uvicorn (`0.54.0`), WebSockets (`17.4`), NumPy (`2.5.5`), Pydantic (`2.14.4`), optional native Rust kernels (`rust/crowdguard-sim`) |
+| **Compute & AI / Vision** | PyTorch (`2.13.0`, CUDA 12.6 / CPU / MPS) for CUDA physics/density simulation and vision inference (`torchvision`, `ultralytics` `8.4.219`, YOLOv8n/s, optional YOLO26n-P2 CrowdHuman, `opencv-python`, `huggingface-hub`). VLM experiments require a separate `llama-cpp-python` installation. |
 | **Vision Tracking** | ByteTrack (via Ultralytics `model.track()` with `lap==0.5.14`) |
 | **Frontend** | Vanilla HTML/CSS/JS with Canvas API |
 | **Testing & Benchmarks** | `pytest`, simulation replay fixtures, venue replay scoring, a per-stage latency profiler, and an ensemble evaluator |
@@ -111,15 +111,15 @@ Setup verifies the published SHA-256 digests of the default YOLO checkpoints bef
 
 | Mode | Command | Host / Port | Notes |
 | :--- | :--- | :--- | :--- |
-| **Windows development** | `.\start.bat` | `127.0.0.1:8001` | Reloads on edits |
-| **Windows CPU detection** | `.\start-cpu.bat` | `127.0.0.1:8001` | Opens the dashboard and forces YOLO to use CPU. |
+| **Windows development** | `.\start.bat` | `127.0.0.1:8001` | Reloads on edits; auto-selects CUDA GPU when available |
+| **Windows CPU mode** | `.\start-cpu.bat` | `127.0.0.1:8001` | Sets `CROWD_VISION_DEVICE=cpu` and `CROWD_SIM_DEVICE=cpu` |
 | **macOS / Linux development** | `./start.sh` | `127.0.0.1:8001` | Reloads on edits |
 
 Open the dashboard in your browser at:
 ```text
 http://localhost:8001/static/index.html
 ```
-`http://localhost:8001/` also opens the dashboard.
+`http://localhost:8001/` also opens the dashboard. (On hybrid-graphics Windows laptops, simulation physics and vision models run on the discrete NVIDIA GPU via CUDA automatically; to also move browser `<canvas>` rendering off the integrated GPU, assign your browser to *High performance* in **Windows Settings → System → Display → Graphics**.)
 
 ### Environment Variables
 
@@ -129,6 +129,7 @@ http://localhost:8001/static/index.html
 | `CROWDGUARD_CROWD_MODEL` | `default` | Primary crowd detector mode (`default` for `yolov8n.pt`, or `crowdhuman` for optional non-commercial YOLO26n-P2 CrowdHuman full-body weights downloaded via `python download_models.py --with-crowdhuman`). |
 | `CROWD_VISION_DEVICE` | `auto` | Choose the first visible CUDA device when available, or CPU otherwise. Set `cpu` or a CUDA ordinal such as `cuda:1` to override YOLO placement. |
 | `CROWD_SIM_DEVICE` | `auto` | Run Social Force physics, spatial density grids, and batch forecast smoothing on CUDA when available (`pytorch_cuda`), or fall back to CPU (`cpu`). |
+| `CROWDGUARD_RUST_SIM_LIBRARY` | Unset | Optional path to the compiled native `crowdguard-sim` shared library for CPU local-density / flow-field acceleration (`docs/rust-simulation.md`). |
 | `CROWD_SEED` | `1337` | Integer RNG seed controlling all derived simulation, physics, and ingress substreams. |
 | `CROWDGUARD_PILOT` | `0` | Set to `1` for the observation-only venue pilot. |
 | `CROWDGUARD_VISION_TOKEN` | Unset | Bearer token for external observation ingestion. Keep the value outside the repository. |
@@ -191,8 +192,10 @@ The suite covers engine behavior, snapshot concurrency, physics parity, observat
 | `test_snapshot_and_clock.py` | Concurrent snapshot reads are safe; tick period is independent of tick work |
 | `test_vision_aggregator.py` | Detection IoU de-duplication, 4-point homography, out-of-plan handling |
 | `test_exceedance.py` | Ensemble variance (`sigma > 0`), probability bounds, divert scaling, autopilot gating, and that the ensemble stays **off** until calibrated |
+| `test_sim_gpu.py` | CUDA device resolution (`auto`/`cpu`/`cuda:N`), GPU-vs-CPU SFM & density parity (`float64`), same-seed CUDA determinism, VRAM allocation, and `/api/simulation/device` |
+| `test_crowd_model_mode.py` | Primary crowd detector switching (`default` vs `crowdhuman`), SHA-256 verification, worker options, and UI mode lock during active capture |
 
-### Per-Stage Latency Benchmark
+### Per-Stage Latency & CUDA GPU Benchmarks
 
 Profiles `density`, `physics`, `reroute`, `forecast`, `serialise`, `spawn`, and end-to-end `update()` across crowd sizes (writing `benchmarks/bench_baseline.json`):
 
@@ -200,7 +203,7 @@ Profiles `density`, `physics`, `reroute`, `forecast`, `serialise`, `spawn`, and 
 .\.venv\Scripts\python.exe scripts/bench.py --agents 50 200 500 1000
 ```
 
-A tick represents `0.5` simulated seconds, so holding `1×` speed means finishing a tick within **500 ms** (`Headroom = 500 ms / tick`):
+A tick represents `0.5` simulated seconds, so holding `1×` speed means finishing a tick within **500 ms** (`Headroom = 500 ms / tick`). Baseline CPU vectorised vs. original scalar reference:
 
 | Agents | Tick (Before) | Tick (After) | Headroom |
 | :--- | :--- | :--- | :--- |
@@ -208,6 +211,16 @@ A tick represents `0.5` simulated seconds, so holding `1×` speed means finishin
 | `200` | 609 ms | **17.0 ms** | 29.4× |
 | `500` | 2,051 ms | **57.0 ms** | 8.8× |
 | `1,000` | 6,633 ms | **199.6 ms** | 2.5× |
+
+Measured full `SimulationEngine.update()` ticks (`CPU` NumPy vs. `NVIDIA GeForce RTX 4050 Laptop GPU` CUDA):
+
+| Agents | CPU Physics | GPU Physics | GPU Density | GPU Tick | VRAM Reserved | Physics Speedup |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `50` | 9.19 ms | 41.36 ms | 7.03 ms | 64.33 ms | 22.00 MB | 0.22× *(WDDM launch floor)* |
+| `220` | 32.20 ms | 38.15 ms | 6.91 ms | 94.24 ms | 34.00 MB | 0.84× |
+| `500` | 111.86 ms | **43.56 ms** | 9.58 ms | **95.29 ms** | 82.00 MB | **2.57×** |
+| `1,000` | 357.97 ms | **110.88 ms** | 11.55 ms | **202.31 ms** | 144.00 MB | **3.23×** |
+| `2,000` | 1,451.00 ms | **188.31 ms** | 15.61 ms | **389.29 ms** | 276.00 MB | **7.71×** |
 
 ### Trajectory Recording & Forecast Accuracy
 
@@ -258,21 +271,25 @@ crowd-guard/
 ├── backend/
 │   ├── autopilot.py          # Guard-railed auto-divert engine & JSONL activity log
 │   ├── data/                 # Arrival profiles, autopilot log, vision calibration
-│   ├── density.py            # Unified local_density() & Fruin LoS classification
+│   ├── density.py            # Unified local_density() & GPU/CPU Fruin LoS classification
 │   ├── ingress.py            # Measured arrival curves (Melbourne CC BY 4.0) + Poisson draws
-│   ├── main.py               # FastAPI app, WebSocket hub & monotonic-deadline tick loop
+│   ├── main.py               # FastAPI app, WebSocket hub, monotonic loop & device API
+│   ├── model_checkpoints.py  # SHA-256 verification & detector mode specs (YOLOv8 / YOLO26n)
 │   ├── models.py             # Pydantic schemas, agent profiles & gate state models
 │   ├── pathfinding.py        # Density-weighted A* & cached exit flow fields
-│   ├── physics.py            # Vectorised Social Force Model over neighbour pairs
+│   ├── physics.py            # GPU-resident CUDA & vectorised NumPy Social Force Model
 │   ├── physics_scalar.py     # Scalar SFM reference implementation for parity tests
 │   ├── prediction.py         # 15-min continuum advection & particle forecast models
 │   ├── rng.py                # SHA-256 derived deterministic RNG substreams
+│   ├── rust_sim.py           # Optional native crowdguard-sim shared library loader
+│   ├── sim_device.py         # CROWD_SIM_DEVICE CUDA/CPU resolver & VRAM telemetry
 │   ├── simulation.py         # Core simulation engine & thread-safe snapshot publisher
-│   └── vision/               # YOLOv8 + ByteTrack, aggregator, model manager
-├── frontend/                 # Dashboard UI (HTML/CSS/JS, Canvas rendering)
+│   └── vision/               # YOLOv8/YOLO26n + ByteTrack, aggregator, model manager
+├── frontend/                 # Dashboard UI (HTML/CSS/JS, Canvas + GPU/VRAM telemetry)
+├── rust/crowdguard-sim/      # Optional native Rust density & flow-field crate
 ├── benchmarks/
 │   ├── README.md             # Tracked: measured baselines, reverted experiments, method
-│   └── *.json, *.npz         # Generated by the scripts below (git-ignored)
+│   └── *.json, *.npz         # Baselines and generated benchmark/trajectory outputs
 ├── scripts/
 │   ├── bench.py              # Per-stage latency profiler across crowd sizes
 │   ├── build_arrival_profiles.py  # Arrival curve builder from sensor data
@@ -280,10 +297,12 @@ crowd-guard/
 │   ├── eval_forecast.py      # Forecast accuracy scorer vs. persistence baseline
 │   ├── eval_reliability.py   # Is p_exceed a calibrated probability? (ECE, Brier)
 │   ├── record_trajectory.py  # Deterministic simulation trajectory recorder
-│   └── record_hotspot.py     # High-density recorder that reaches LoS E
-├── tests/                    # Python regression tests
+│   ├── record_hotspot.py     # High-density recorder that reaches LoS E
+│   ├── rust_sim_parity.py    # Native Rust kernel parity verification against Python
+│   └── smoke_deploy.py       # Headless deployment smoke check (HTTP + WebSocket)
+├── tests/                    # Python regression & CUDA GPU parity tests
 ├── weights/                  # Downloaded AI model weights (populated by download_models.py)
-├── download_models.py        # Downloads YOLOv8 (+ optional SmolVLM2) weights
+├── download_models.py        # Downloads YOLOv8n/s (+ optional YOLO26n CrowdHuman & SmolVLM2)
 ├── render.yaml               # Render free-tier deployment blueprint
 ├── requirements.txt          # Pinned local dependencies (including vision/GPU stack)
 ├── requirements-deploy.txt   # Pinned headless deployment dependencies (simulation-only)
