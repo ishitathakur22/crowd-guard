@@ -96,7 +96,7 @@ class ModelManager:
         logger.info(f"Registered model: {name} ({model_type}) @ {path}")
         return info
 
-    def load_model(self, name: str, loader_fn) -> bool:
+    def load_model(self, name: str, loader_fn, *, model_bytes=None) -> bool:
         """
         Load a model using the provided loader function.
         Tracks VRAM before/after to calculate per-model usage.
@@ -104,6 +104,7 @@ class ModelManager:
         Args:
             name: Registered model name
             loader_fn: Callable that performs the actual model loading. Must return True/False.
+            model_bytes: Optional callable returning the model's CUDA tensor bytes.
         """
         if name not in self._models:
             logger.error(f"Model '{name}' is not registered.")
@@ -115,7 +116,7 @@ class ModelManager:
             logger.error(f"Weight file not found for '{name}': {info.path}")
             return False
 
-        vram_before = self._get_gpu_memory_used_mb(info.device)
+        vram_before = self._get_gpu_memory_used_mb(info.device) if model_bytes is None else 0.0
         start_time = time.time()
 
         logger.info(f"Loading '{name}' from {info.path} on {info.device}...")
@@ -131,7 +132,7 @@ class ModelManager:
 
         load_time = round(time.time() - start_time, 2)
         vram_after = self._get_gpu_memory_used_mb(info.device)
-        vram_used = round(vram_after - vram_before, 1)
+        vram_used = round(model_bytes() / (1024 ** 2) if model_bytes else vram_after - vram_before, 1)
 
         info.loaded = True
         info.load_time_sec = load_time

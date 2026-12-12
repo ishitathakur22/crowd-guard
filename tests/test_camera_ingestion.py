@@ -93,19 +93,21 @@ def test_http_observation_changes_engine_and_disconnect_clears_it(camera, monkey
 
 
 class FixtureCapture:
-    def __init__(self):
+    def __init__(self, frame_count=2, readable_frames=2):
         self.frame = 0
+        self.frame_count = frame_count
+        self.readable_frames = readable_frames
         self.released = False
 
     def get(self, prop):
         return {
-            cv2.CAP_PROP_FRAME_COUNT: 2,
+            cv2.CAP_PROP_FRAME_COUNT: self.frame_count,
             cv2.CAP_PROP_FPS: 25,
             cv2.CAP_PROP_POS_MSEC: 40 * (self.frame - 1),
         }.get(prop)
 
     def read(self):
-        if self.frame == 2:
+        if self.frame == self.readable_frames:
             return False, None
         self.frame += 1
         return True, np.zeros((60, 80, 3), dtype=np.uint8)
@@ -158,6 +160,40 @@ def test_replay_emits_measured_person_empty_frame_and_end(camera):
     assert health["processed_frames"] == health["latency_sample_count"] == 2
     assert health["read_failures"] == 0
     assert health["hardware_dropped_frames"] is None
+
+
+@pytest.mark.parametrize("reported, readable, validation_error, expected", [
+    (20, 8, None, "error"),
+    (0, 0, None, "error"),
+    (0, 2, None, "unverified"),
+    (0, 2, "FFmpeg found corruption", "error"),
+])
+def test_replay_distinguishes_truncation_from_end_of_stream(
+    camera, monkeypatch, reported, readable, validation_error, expected,
+):
+    camera, _ = camera
+    camera.workers = {"crowd": FixtureWorker()}
+    capture = FixtureCapture(frame_count=reported, readable_frames=readable)
+    paths = ["first.avi", "second.avi"]
+    opened = []
+
+    async def open_capture(path):
+        opened.append(path)
+        return capture
+
+    async def verify(path, count, stop):
+        assert path == "first.avi" and count == readable and not stop.is_set()
+        return validation_error
+
+    monkeypatch.setattr("backend.vision.pipeline._verify_unknown_length_replay", verify)
+    monkeypatch.setattr(camera, "open_capture", open_capture)
+    asyncio.run(camera.scan_videos(paths))
+    assert capture.released and camera.stream_status == expected
+    assert opened == ["first.avi"]
+    health = camera.capture_health()
+    assert health["processed_frames"] == readable
+    assert health["read_failures"] == (expected == "error")
+    assert health["replay_error"]
 
 
 def test_capture_health_tracks_disconnect_recovery_and_stop(camera, monkeypatch):

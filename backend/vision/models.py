@@ -3,6 +3,7 @@ import os
 import base64
 import json
 import time
+from itertools import chain
 import numpy as np
 import torch
 import logging
@@ -99,7 +100,14 @@ class YOLOWorker(BaseVisionModel):
             self.loaded = True
             return True
 
-        return model_manager.load_model(self.registration_name, _loader)
+        def _model_bytes():
+            network = self.model.model
+            return sum(
+                tensor.numel() * tensor.element_size()
+                for tensor in chain(network.parameters(), network.buffers()) if tensor.is_cuda
+            )
+
+        return model_manager.load_model(self.registration_name, _loader, model_bytes=_model_bytes)
 
     def predict(self, frame: np.ndarray):
         if not self.loaded or self.model is None:

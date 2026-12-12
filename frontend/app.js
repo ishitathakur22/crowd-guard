@@ -767,6 +767,7 @@ function updateAllUI() {
     const mins = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
     const secs = String(totalSec % 60).padStart(2, '0');
     simClock.textContent = `T + ${hrs}:${mins}:${secs}`;
+    tickCounter.textContent = Number.isInteger(s.tick_count) ? `Tick ${s.tick_count}` : 'Tick —';
 
     // Average density badge
     avgDensityBadge.textContent = canShowDensity ? `Avg ${(s.avg_density || 0).toFixed(1)}` : 'Avg —';
@@ -848,7 +849,7 @@ function updateGateList(gates, disabledControls) {
                 <span>${escapeHtml(g.gate_id)}</span>
             </div>
             <span class="gate-queue ${q > 0 ? 'has-queue' : ''}" title="People waiting outside / estimated wait">${q} q${waitLabel ? ' · ' + waitLabel : ''}</span>
-            <span class="gate-rate">${Number(g.target_rate_per_sec ?? 0).toFixed(1)}/s</span>
+            <span class="gate-rate">${(g.action === 'CLOSE' ? 0 : Number(g.target_rate_per_sec ?? 0)).toFixed(1)}/s</span>
             <div class="gate-controls" data-gate="${escapeHtml(g.gate_id)}">
                 <button class="gate-btn open-btn" data-gate-action="OPEN_FULL" title="Simulate opening gate" ${disabled}>●</button>
                 <button class="gate-btn throttle-btn" data-gate-action="THROTTLE_FLOW" title="Simulate throttling gate" ${disabled}>◐</button>
@@ -1776,8 +1777,12 @@ function updateVisionDashboard(data) {
     const scene = data.vlm_analysis;
     if (sceneEl) {
         sceneEl.hidden = !scene?.summary;
+        const elapsed = Math.floor(Math.max(0, Number(scene?.captured_at) || 0));
+        const timestamp = scene?.source === 'replay'
+            ? `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`
+            : new Date(scene?.captured_at * 1000).toLocaleTimeString();
         sceneEl.textContent = scene?.summary
-            ? `Scene description (${new Date(scene.captured_at * 1000).toLocaleTimeString()}) ${scene.summary}`
+            ? `Scene description (${timestamp}) ${scene.summary}`
             : '';
     }
 
@@ -1791,6 +1796,9 @@ function updateVisionDashboard(data) {
             const label = task === 'surveillance' ? 'Custom surveillance detector' : task;
             html += `<span class="vision-det-label" style="color:${color}">● ${escapeHtml(label)}</span>`;
             html += `<span class="vision-det-count">${Number(count)}</span></div>`;
+        }
+        if (health?.replay_error) {
+            html += `<div class="vision-det-row">${escapeHtml(health.replay_error)}</div>`;
         }
         if (health?.surveillance?.error) {
             html += `<div class="vision-det-row">Custom surveillance detector unavailable. ${escapeHtml(health.surveillance.error)}</div>`;
@@ -1811,7 +1819,6 @@ function updateVisionDashboard(data) {
     const vramStatusEl = document.getElementById('vision-vram-status');
 
     if (data.model_manager) {
-        hasVisionVramTelemetry = true;
         const mm = data.model_manager;
 
         if (modelEl && mm.models) {
@@ -1819,7 +1826,7 @@ function updateVisionDashboard(data) {
             for (const [name, info] of Object.entries(mm.models)) {
                 const icon = info.loaded ? '●' : '○';
                 const color = info.loaded ? '#22c55e' : '#64748b';
-                const title = info.loaded ? `VRAM: ${Number(info.vram_mb)}MB | Latency: ${Number(info.last_inference_ms)}ms` : 'Not loaded';
+                const title = info.loaded ? `${escapeHtml(info.device)} | VRAM: ${Number(info.vram_mb)} MB | Latency: ${Number(info.last_inference_ms)} ms` : 'Not loaded';
                 html += `<span title="${title}" style="color:${color};margin-right:8px;font-size:0.7rem;cursor:help;">${icon} ${escapeHtml(name)}</span>`;
             }
             modelEl.innerHTML = html;
@@ -1830,14 +1837,16 @@ function updateVisionDashboard(data) {
             const barEl = document.getElementById('vram-bar');
 
             if (mm.gpu_available) {
-                spanEl.textContent = `YOLO VRAM: ${mm.used_vram_mb}MB / ${mm.total_vram_mb}MB`;
-                const pct = Math.min(100, Math.round((mm.used_vram_mb / mm.total_vram_mb) * 100));
+                spanEl.textContent = `Vision models (${mm.device}): ${mm.models_vram_mb} MB VRAM`;
+                spanEl.title = `Process allocation ${mm.used_vram_mb} MB / ${mm.total_vram_mb} MB`;
+                const pct = Math.min(100, (mm.models_vram_mb / mm.total_vram_mb) * 100);
                 if (barEl) {
                     barEl.style.width = pct + '%';
                     barEl.style.backgroundColor = pct > 90 ? 'var(--los-critical)' : pct > 75 ? 'var(--los-d)' : 'var(--accent-purple)';
                 }
             } else {
                 spanEl.textContent = 'YOLO device: CPU';
+                spanEl.removeAttribute('title');
                 if (barEl) barEl.style.width = '0%';
             }
         }
@@ -1955,8 +1964,6 @@ function initEventSetup() {
     setInterval(refreshIngressReadout, 5000);  // rate follows the hourly curve as sim time advances
 }
 
-let hasVisionVramTelemetry = false;
-
 async function refreshSimDevice() {
     const labelEl = document.getElementById('sim-device-label');
     const barEl = document.getElementById('sim-vram-bar');
@@ -1977,13 +1984,6 @@ async function refreshSimDevice() {
                 const pct = Math.min(100, Math.max(2, Math.round((info.vram_reserved_mb / info.vram_total_mb) * 100)));
                 barEl.style.width = `${pct}%`;
                 barEl.style.backgroundColor = pct > 90 ? 'var(--los-critical)' : pct > 75 ? 'var(--los-d)' : 'var(--accent-cyan)';
-            }
-            if (!hasVisionVramTelemetry) {
-                const vramStatusEl = document.getElementById('vision-vram-status');
-                const vSpan = vramStatusEl?.querySelector('span');
-                const vBar = document.getElementById('vram-bar');
-                if (vSpan) vSpan.textContent = `VRAM (${Math.round(info.vram_reserved_mb)}MB / ${Math.round(info.vram_total_mb)}MB)`;
-                if (vBar) vBar.style.width = `${Math.min(100, Math.round((info.vram_reserved_mb / info.vram_total_mb) * 100))}%`;
             }
         } else {
             labelEl.textContent = `Compute: CPU (${info.device || 'cpu'})`;

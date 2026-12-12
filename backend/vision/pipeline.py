@@ -4,6 +4,9 @@ import asyncio
 import json
 import logging
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -67,6 +70,44 @@ async def _read_replay_frame(cap):
         # A caller cancelling replay must still wait before releasing the handle.
         await asyncio.gather(read, return_exceptions=True)
         raise
+
+
+async def _verify_unknown_length_replay(path, processed, stop):
+    """Require an independent strict decode when capture has no frame count."""
+    ffmpeg = os.environ.get("CROWDGUARD_FFMPEG") or shutil.which("ffmpeg")
+    if not ffmpeg or path is None:
+        return "Cannot verify this video's ending without a frame count. Set CROWDGUARD_FFMPEG to FFmpeg's executable."
+    try:
+        process = subprocess.Popen(
+            [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+             "-i", str(Path(path).resolve()), "-map", "0:v:0", "-fps_mode", "passthrough",
+             "-stats_period", "3600", "-progress", "pipe:1", "-f", "null", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return "Could not start FFmpeg to verify the video ending. Check CROWDGUARD_FFMPEG."
+    output = asyncio.create_task(asyncio.to_thread(process.communicate))
+    stopped = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait((output, stopped), return_when=asyncio.FIRST_COMPLETED)
+        if stop.is_set():
+            return None
+        stdout, _ = await output
+        counts = re.findall(rb"^frame=\s*(\d+)\s*$", stdout, re.MULTILINE)
+        if process.returncode != 0 or not counts or b"progress=end" not in stdout:
+            return "FFmpeg could not verify the complete video. The recording may be damaged."
+        if int(counts[-1]) != processed:
+            return f"Video scan processed {processed} frames, but FFmpeg decoded {int(counts[-1])}."
+        return None
+    finally:
+        stopped.cancel()
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.gather(output, stopped, return_exceptions=True)
 
 
 class VisionPipeline:
@@ -348,6 +389,7 @@ class VisionPipeline:
         self._capture_source = source
         self._processed_frames = 0
         self._read_failures = 0
+        self._replay_error = None
         self._reconnect_attempts = 0
         self._reconnect_successes = 0
         self._latest_capture_monotonic = None
@@ -378,6 +420,7 @@ class VisionPipeline:
             "source": self._capture_source,
             "processed_frames": self._processed_frames,
             "read_failures": self._read_failures,
+            "replay_error": self._replay_error,
             "reconnect_attempts": self._reconnect_attempts,
             "reconnect_successes": self._reconnect_successes,
             "latest_frame_age_sec": age,
@@ -398,7 +441,8 @@ class VisionPipeline:
         self.stream_status = status
         if status != "streaming":
             self.fps = 0.0
-            self.last_vlm_analysis = None
+            if status != "ended" or (self.last_vlm_analysis or {}).get("source") != "replay":
+                self.last_vlm_analysis = None
             self._scene_session = None
             self._metric_depth.invalidate_session()
             if session_id is not None and self.on_observation_lost is not None:
@@ -407,7 +451,7 @@ class VisionPipeline:
                 self.on_vision_update({
                     "stream_status": status, "mode": self.mode, "fps": 0,
                     "frame": self.frame_count, "total_frames": self.total_frames,
-                    "vlm_analysis": None,
+                    "vlm_analysis": self.last_vlm_analysis,
                     "pilot_models": self.pilot_runtime.latest if status == "ended" and self.pilot_runtime else None,
                 })
 
@@ -423,6 +467,21 @@ class VisionPipeline:
             return
         self._scene_task = asyncio.create_task(self._describe_scene(frame.copy(), observation))
 
+    async def _sample_replay_scene(self, frame, observation):
+        if self._scene_model is None:
+            return
+        if self._scene_session != observation.session_id:
+            self._scene_session = observation.session_id
+            self._next_scene_time = 0.0
+        if observation.captured_at >= self._next_scene_time:
+            # Keep replay samples on the media timeline even when decoding
+            # runs faster than playback or the model needs to warm up.
+            if self._scene_task is not None:
+                await asyncio.shield(self._scene_task)
+            if not self._stop_requested.is_set():
+                self._scene_task = asyncio.create_task(self._describe_scene(frame.copy(), observation))
+                await asyncio.shield(self._scene_task)
+
     async def _describe_scene(self, frame, observation):
         try:
             summary = await asyncio.to_thread(self._scene_model.describe, frame)
@@ -430,14 +489,18 @@ class VisionPipeline:
             if self._scene_session == observation.session_id:
                 self.last_vlm_analysis = None
                 self._next_scene_time = float("inf")
-                logger.warning("Scene descriptions paused for this camera session: %s", exc)
+                logger.warning("Scene descriptions paused for this capture session: %s", exc)
             return
         if self._scene_session == observation.session_id and not self._stop_requested.is_set():
-            self._next_scene_time = time.monotonic() + SCENE_DESCRIPTION_INTERVAL_SEC
+            is_replay = observation.source == "replay"
+            clock = observation.captured_at if is_replay else time.monotonic()
+            self._next_scene_time = clock + SCENE_DESCRIPTION_INTERVAL_SEC
             self.last_vlm_analysis = {
                 "summary": summary, "captured_at": observation.captured_at, "camera_id": observation.camera_id,
             }
-            if self.on_scene_description is not None:
+            if is_replay:
+                self.last_vlm_analysis["source"] = "replay"
+            elif self.on_scene_description is not None:
                 await self.on_scene_description(self.last_vlm_analysis)
 
     async def start(self):
@@ -460,9 +523,11 @@ class VisionPipeline:
             await self.close_metric_depth()
             self._status("unavailable")
             return
-        await self.run_capture(cap, "replay" if replay else "camera", camera_id)
+        await self.run_capture(cap, "replay" if replay else "camera", camera_id,
+                               replay_path=self.source if replay else None)
 
-    async def run_capture(self, cap, source, camera_id, *, realtime=True, require_calibration=False):
+    async def run_capture(self, cap, source, camera_id, *, realtime=True, require_calibration=False,
+                          replay_path=None):
         """Process an open source. Capture time and inference completion use distinct clocks."""
         self.cap = cap
         self.running = True
@@ -503,6 +568,28 @@ class VisionPipeline:
                     break
                 if not ok or frame is None:
                     if source == "replay":
+                        if self.frame_count == 0 or self.frame_count < self.total_frames:
+                            self._read_failures += 1
+                            self._replay_error = (
+                                f"Video stopped after {self.frame_count} of {self.total_frames} expected frames."
+                                if self.total_frames else "Video contains no readable frames."
+                            )
+                        elif not self.total_frames:
+                            self._replay_error = await _verify_unknown_length_replay(
+                                replay_path, self.frame_count, self._stop_requested,
+                            )
+                            if self._replay_error:
+                                self._read_failures += 1
+                            elif not self._stop_requested.is_set():
+                                end_status = "unverified"
+                                self._replay_error = (
+                                    f"Decoded {self.frame_count} frames. The recording has no declared length, "
+                                    "so completion cannot be verified."
+                                )
+                        if self._replay_error:
+                            logger.warning("%s", self._replay_error)
+                            if end_status != "unverified":
+                                end_status = "error"
                         break
                     self._read_failures += 1
                     self._status("disconnected", session_id)
@@ -627,7 +714,12 @@ class VisionPipeline:
                     self.fps = round(fps_frames / (now - fps_started), 1)
                     fps_started, fps_frames = now, 0
                 self._status("streaming")
-                self._schedule_scene_description(frame, observation)
+                if source == "replay":
+                    await self._sample_replay_scene(frame, observation)
+                    if self._stop_requested.is_set():
+                        break
+                else:
+                    self._schedule_scene_description(frame, observation)
                 if self.on_vision_update is not None:
                     counts = {name: len(detections) for name, detections in zip(workers, results)
                               if detections is not None}
@@ -675,9 +767,13 @@ class VisionPipeline:
             self._reset_capture_health("replay")
             cap = await self.open_capture(str(path))
             if cap is None:
+                self.frame_count = self.total_frames = 0
+                self._replay_error = "Could not open the selected video."
                 self._status("unavailable")
-                continue
-            await self.run_capture(cap, "replay", camera_id or "unbound-replay")
+                break
+            await self.run_capture(cap, "replay", camera_id or "unbound-replay", replay_path=path)
+            if self.stream_status != "ended":
+                break
 
     def prepare(self):
         self._stop_requested = asyncio.Event()

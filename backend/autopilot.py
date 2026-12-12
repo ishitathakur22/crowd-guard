@@ -160,10 +160,11 @@ class Autopilot:
         now = time.monotonic() if now is None else now
         with self._lock:
             # Most urgent actionable recommendation per origin gate
+            open_origins = {g.gate_id for g in engine.gate_objects if g.action != "CLOSE"}
             wanted: Dict[str, dict] = {}
             for w in engine.forecast_warnings:
                 o, t, pct = w.get("origin_gate"), w.get("target_gate"), w.get("divert_pct", 0)
-                if not o or not t or not pct or pct <= 0:
+                if o not in open_origins or not t or not pct or pct <= 0:
                     continue
                 if w["eta_sec"] > AUTO_ACT_MAX_ETA_SEC:
                     continue
@@ -206,7 +207,7 @@ class Autopilot:
                 if o in receiving:                       # this gate is absorbing someone else's arrivals
                     continue
                 target = p["target"]
-                if target in engine._diverts or target in receiving:
+                if target not in open_origins or target in engine._diverts or target in receiving:
                     # recommended target is taken: use the least-loaded other open gate, or wait
                     options = [
                         g for g in engine.gate_objects

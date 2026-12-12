@@ -232,6 +232,7 @@ class SimulationEngine:
             rng=self.rng.derive("ingress"),
         )
         self.auto_ingress = venue is None or measured_arrivals is not None
+        self._forecast_ingress_enabled = self.auto_ingress
         self.prediction_engine.set_arrival_model(self.arrival_model if venue is None else None, self.gates)
         self.prediction_engine.measured_arrivals = measured_arrivals
         self.prediction_engine.gate_ids = tuple(g.gate_id for g in self.gate_objects)
@@ -924,7 +925,9 @@ class SimulationEngine:
         # 9. Run prediction forecast periodically
         seeded = self._coverage is not None
         forecast_clock = observed_time if seeded else self.sim_time
-        forecast_due = switched or self.tick_count % self.prediction_interval == 0
+        ingress_enabled = self.auto_ingress
+        forecast_due = (switched or self.tick_count % self.prediction_interval == 0
+                        or ingress_enabled != self._forecast_ingress_enabled)
         if seeded and forecast_clock - self.prediction_engine.forecast_made_at >= (
             self.prediction_interval * TICK_DURATION_SEC
         ):
@@ -940,7 +943,7 @@ class SimulationEngine:
                 sim_time_sec=forecast_clock,
                 initial_density=raw_density if seeded else None,
                 arrival_start_sec=observed_time,
-                allow_demo_arrivals=not self.shadow_mode,
+                allow_demo_arrivals=ingress_enabled and not self.shadow_mode,
                 allow_measured_arrivals=allow_measured,
             )
             self.forecast_source = "simulation"
@@ -956,6 +959,7 @@ class SimulationEngine:
                 self.forecast_observation = None
         elif not can_forecast:
             self._reset_forecast()
+        self._forecast_ingress_enabled = ingress_enabled
 
         # 10. Early warnings: zones the forecast expects to pile up in the next 15 minutes
         self.forecast_warnings = self._enrich_warnings(
@@ -1204,7 +1208,12 @@ class SimulationEngine:
                 key=lambda g: (g.position.x - w["cell_x"]) ** 2 + (g.position.y - w["cell_y"]) ** 2,
                 default=None,
             )
-            candidates = [g for g in self.gate_objects if open_gate(g) and (origin is None or g.gate_id != origin.gate_id)]
+            if origin is not None and origin.action == GateAction.CLOSE:
+                # Arrivals already bypass this gate. Selecting a different origin
+                # would divert arrivals feeding a different part of the venue.
+                origin = None
+            candidates = [g for g in self.gate_objects
+                          if origin is not None and g.gate_id != origin.gate_id and open_gate(g)]
             target = min(candidates, key=lambda g: (g.queue_length, -g.target_rate_per_sec), default=None)
 
             peak = w["peak_density"]
@@ -1239,7 +1248,7 @@ class SimulationEngine:
             w["zone_label"] = self.zone_label(w["cell_x"], w["cell_y"])
             w["origin_gate"] = origin.gate_id if origin else None
             w["target_gate"] = target.gate_id if target else None
-            w["divert_pct"] = pct
+            w["divert_pct"] = pct if origin and target else 0
         return warnings
 
     def divert_gate(self, origin_id: str, target_id: str, pct, source: str = "operator",
@@ -1252,12 +1261,11 @@ class SimulationEngine:
         if not isfinite(pct):
             return False
         pct = max(1.0, min(100.0, pct))
-        ids = {g.gate_id for g in self.gate_objects}
-        if origin_id not in ids or target_id not in ids or origin_id == target_id:
-            return False
-
         with self._observation_lock:
-            if self.shadow_mode:
+            gates = {g.gate_id: g for g in self.gate_objects}
+            origin, target = gates.get(origin_id), gates.get(target_id)
+            if (self.shadow_mode or origin is None or target is None or origin is target
+                    or origin.action == GateAction.CLOSE or target.action == GateAction.CLOSE):
                 return False
             self._diverts[origin_id] = {
                 "target": target_id,
@@ -1267,8 +1275,6 @@ class SimulationEngine:
             }
         self.autopilot.clear_pending(origin_id)
 
-        by_id = {g.gate_id: g for g in self.gate_objects}
-        o, t = by_id[origin_id], by_id[target_id]
         head = f"diverted {int(pct)}% of {self._gate_name(origin_id)} arrivals to {self._gate_name(target_id)}"
         if source == "autopilot" and context:
             eta = context.get("eta_sec", 0)
@@ -1283,7 +1289,7 @@ class SimulationEngine:
             "divert", source, message, self.sim_time,
             {
                 "origin": origin_id, "target": target_id, "pct": int(pct),
-                "origin_queue": o.queue_length, "target_queue": t.queue_length,
+                "origin_queue": origin.queue_length, "target_queue": target.queue_length,
                 **(context or {}),
             },
         )
@@ -1381,6 +1387,7 @@ class SimulationEngine:
                 alert["message"] = alert["message"].replace(" - rerouting active", "")
         return {
             **state,
+            "tick_count": self.tick_count,
             "observation": self._observation_metadata,
             "forecast_source": self.forecast_source,
             "forecast_observation": self.forecast_observation,

@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -19,6 +21,29 @@ from backend import main
 from backend.pilot_models import MODEL_FAMILIES, PilotModels
 from backend.vision import pilot
 from backend.vision.pipeline import VisionPipeline
+
+
+def test_incomplete_pilot_replay_never_records_evidence(tmp_path, monkeypatch):
+    recording = tmp_path / "recording.avi"
+    recording.write_bytes(b"video")
+    replay_error = "Video stopped after 8 of 20 expected frames."
+    pipeline = SimpleNamespace(
+        stream_status="error", scan_videos=AsyncMock(),
+        capture_health=lambda: {"replay_error": replay_error}, pilot_runtime=None,
+    )
+    candidate = SimpleNamespace(calls={"detection": 8}, close=Mock())
+    registry = SimpleNamespace(record_replay=Mock())
+    active = object()
+    monkeypatch.setattr(main, "vision_pipeline", pipeline)
+    monkeypatch.setattr(main, "pilot_models", registry)
+    monkeypatch.setattr(main, "latest_vision_update", {})
+
+    asyncio.run(main._replay_candidate(recording, "west", candidate, active))
+
+    assert main.latest_vision_update["pilot_replay"] == {"status": "error", "detail": replay_error}
+    registry.record_replay.assert_not_called()
+    candidate.close.assert_called_once()
+    assert pipeline.pilot_runtime is active
 
 
 def _bundle(registry, task, version, labels, prep, weights, *, family=None, format="pt"):

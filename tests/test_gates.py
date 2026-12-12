@@ -19,6 +19,7 @@ if _ROOT not in sys.path:
     _ROOT_PARENT = str(pathlib.Path(_ROOT).parent)
     sys.path.insert(0, _ROOT)
 
+from backend.autopilot import Autopilot  # noqa: E402
 from backend.models import GateAction  # noqa: E402
 from backend.simulation import TICK_DURATION_SEC, SimulationEngine  # noqa: E402
 
@@ -33,6 +34,28 @@ def engine(seed=11):
 
 def total_queued(e):
     return sum(g.queue_length for g in e.gate_objects)
+
+
+def test_autopilot_discards_a_pending_divert_when_the_origin_closes():
+    e = engine()
+    e.autopilot = Autopilot()
+    e.autopilot.set_config(enabled=True, wait_sec=15)
+    origin, target = e.gate_objects[:2]
+    warning = {
+        "cell_x": int(origin.position.x), "cell_y": int(origin.position.y),
+        "peak_density": 4.0, "local_density": 2.0, "eta_sec": 60,
+    }
+    e.forecast_warnings = e._enrich_warnings([warning.copy()])
+    e.autopilot.evaluate(e, now=0)
+    assert origin.gate_id in e.autopilot.pending
+
+    assert e.actuate_gate(origin.gate_id, "CLOSE")
+    e.autopilot.evaluate(e, now=15)
+    assert not e.autopilot.pending
+    assert not e._diverts
+    assert not e.divert_gate(origin.gate_id, target.gate_id, 25, source="autopilot")
+    assert all(entry["kind"] != "divert" for entry in e.autopilot.log)
+    assert e._enrich_warnings([warning.copy()])[0]["divert_pct"] == 0
 
 
 # ── basic admission ───────────────────────────────────────────────

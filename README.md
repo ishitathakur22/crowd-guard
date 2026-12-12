@@ -53,7 +53,7 @@ flowchart LR
 
 ### Vision & AI (Local)
 
-- **Detection and tracking.** Switchable primary crowd detector (`POST /api/vision/crowd-model` or `CROWDGUARD_CROWD_MODEL`): YOLOv8n (`default`) or dense-crowd full-body YOLO26n-P2 (`crowdhuman`, `640×640`, `max_det=300`, non-commercial `CC BY-NC 4.0`) paired with ByteTrack produce pedestrian foot positions. The traffic worker (`yolov8s.pt`) contributes to the camera preview, and checkpoints are SHA-256 verified before load (`backend/model_checkpoints.py`). Calibrated observations carry capture time, camera ID, measured coverage, and calibration revision.
+- **Detection and tracking.** Switchable primary crowd detector (`POST /api/vision/crowd-model` or `CROWDGUARD_CROWD_MODEL`): YOLOv8n (`default`) or dense-crowd full-body YOLO26n-P2 (`crowdhuman`, `640×640`, `max_det=700`, non-commercial `CC BY-NC 4.0`) paired with ByteTrack produce pedestrian foot positions. The traffic worker (`yolov8s.pt`) contributes to the camera preview, and checkpoints are SHA-256 verified before load (`backend/model_checkpoints.py`). Calibrated observations carry capture time, camera ID, measured coverage, and calibration revision.
 - **Optional metric depth.** A locally verified ONNX model compares depth-derived positions with homography for a calibrated camera. Shadow pilots can explicitly enable floor screening or position fusion. [Metric depth](docs/pilot-metric-depth.md)
 - **Observed density.** Fresh camera counts replace simulated counts in covered cells. The dashboard identifies camera and replay data, partial coverage and fallback when observations expire.
 - **Shadow pilot.** CrowdGuard publishes warnings and gate proposals for review. Camera-backed forecasts need independent venue measurements before operational use.
@@ -105,7 +105,7 @@ The simulation profile uses `requirements-deploy.txt`. The edge profile adds `re
 
 ### Running the Server
 
-The startup scripts serve the backend and dashboard together. Set `ENABLE_VISION=0` for the simulation-only profile. Use the loopback commands in the [runbook](docs/edge-pilot.md) for venue footage.
+The startup scripts serve the backend and dashboard together. The local dashboard loads YOLO models at startup when the selected vision device is CUDA. The Vision panel shows model VRAM separately from process allocation. Set `ENABLE_VISION=0` for the simulation-only profile. Use the loopback commands in the [runbook](docs/edge-pilot.md) for venue footage.
 
 Setup verifies the published SHA-256 digests of the default YOLO checkpoints before use. Supply custom model checkpoints only from a trusted source. [Ultralytics release assets](https://github.com/ultralytics/assets/releases/expanded_assets/v8.4.0)
 

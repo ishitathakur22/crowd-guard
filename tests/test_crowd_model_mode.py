@@ -123,7 +123,7 @@ def test_yolo_worker_verifies_crowdhuman_checksum_and_forwards_inference_options
     monkeypatch.setattr(models, "model_manager", SimpleNamespace(
         device="cpu",
         register=lambda *a, **kw: None,
-        load_model=lambda name, loader: loader(),
+        load_model=lambda name, loader, *, model_bytes: loader(),
         unload_model=lambda name, fn: fn(),
         record_inference=lambda *a: None,
     ))

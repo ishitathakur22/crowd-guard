@@ -26,6 +26,30 @@ def test_scene_activity_is_opt_in(monkeypatch):
     record.assert_not_called()
 
 
+def test_replay_scene_notes_follow_media_time_and_survive_completion(tmp_path):
+    pipeline = VisionPipeline(calibration_path=tmp_path / "calibration.json", include_scene_descriptions=False)
+    describe = Mock(return_value="People are crossing.")
+    pipeline._scene_model = SimpleNamespace(describe=describe)
+    updates = []
+    pipeline.on_vision_update = updates.append
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    async def exercise():
+        for timestamp in (0, 14.9, 15, 29.9, 30):
+            await pipeline._sample_replay_scene(frame, SimpleNamespace(
+                source="replay", camera_id="clip", session_id="replay", captured_at=timestamp,
+            ))
+        pipeline._status("ended")
+        assert updates[-1]["vlm_analysis"] == {
+            "source": "replay", "captured_at": 30, "camera_id": "clip", "summary": "People are crossing.",
+        }
+        pipeline._status("connecting")
+        assert updates[-1]["vlm_analysis"] is None
+
+    asyncio.run(exercise())
+    assert describe.call_count == 3
+
+
 @pytest.mark.parametrize("patch", [{"camera_id": "rtsp://camera"}, {"camera_id": ""},
                                     {"captured_at": float("nan")}, {"captured_at": True}, {"summary": "  "}])
 def test_scene_activity_rejects_invalid_metadata(monkeypatch, patch):

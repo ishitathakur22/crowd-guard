@@ -57,7 +57,14 @@ LOG_SCENE_NOTES = os.environ.get("CROWDGUARD_LOG_SCENE_NOTES", "").strip().lower
 
 @asynccontextmanager
 async def lifespan(application):
+    if vision_pipeline is not None:
+        crowd_worker = getattr(vision_pipeline, "workers", {}).get("crowd")
+        if crowd_worker is not None and crowd_worker.device.startswith("cuda:"):
+            result = await asyncio.to_thread(vision_pipeline.initialize)
+            if result["unavailable"]:
+                logger.warning("Vision models unavailable at startup: %s", result["unavailable"])
     runtime = application.state
+    runtime.simulation_update_lock = asyncio.Lock()
     runtime.simulation_phase = "starting"
     runtime.simulation_progress_at = time.monotonic()
     runtime.simulation_task = asyncio.create_task(simulation_loop(runtime))
@@ -342,7 +349,8 @@ async def simulation_loop(runtime):
 
         period = max(MIN_TICK_PERIOD_SEC, TICK_DURATION_SEC / max(speed, 0.1))
         try:
-            await loop.run_in_executor(None, sim_engine.update)
+            async with runtime.simulation_update_lock:
+                await loop.run_in_executor(None, sim_engine.update)
         except Exception:
             runtime.simulation_phase = "tick_failed"
             runtime.simulation_progress_at = time.monotonic()
@@ -361,6 +369,18 @@ async def simulation_loop(runtime):
         else:
             await asyncio.sleep(next_deadline - now)
 
+
+async def _refresh_paused_snapshot(*, was_paused=False):
+    if not sim_engine.shadow_mode and (was_paused or sim_engine.sim_speed == 0):
+        # An in-flight tick can finish after a pause request. Publish after it
+        # has finished so an older snapshot cannot replace the operator state.
+        lock = getattr(app.state, "simulation_update_lock", None)
+        if lock is None:
+            sim_engine._publish_snapshot()
+        else:
+            async with lock:
+                sim_engine._publish_snapshot()
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # WEBSOCKET CONNECTION MANAGER
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -377,6 +397,7 @@ class ConnectionManager:
         # this up naturally.
         if not sim_engine.agents and not sim_engine.shadow_mode:
             sim_engine.spawn_agents(220)
+            await _refresh_paused_snapshot()
 
         # Send initial grid config + venue metadata
         await websocket.send_json({
@@ -471,9 +492,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 except ValidationError:
                     continue
                 _spawn_manual(spawn.count)
+                await _refresh_paused_snapshot()
             elif action == "clear" and not sim_engine.shadow_mode:
                 sim_engine.agents.clear()
                 sim_engine.suggested_routes.clear()
+                await _refresh_paused_snapshot()
             elif action in ("gate_control", "divert_gate"):
                 request_id = command.get("request_id")
                 if not isinstance(request_id, str) or len(request_id) > 200:
@@ -492,6 +515,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         result.update(status=_gate_status(applied), **divert.model_dump())
                 except ValidationError:
                     result.update(status="error")
+                await _refresh_paused_snapshot()
                 await websocket.send_json(result)
     except (WebSocketDisconnect, OSError):
         pass
@@ -516,11 +540,17 @@ async def broadcast_vision_state():
     """Broadcast vision pipeline metrics to all connected clients."""
     if not ENABLE_VISION or vision_pipeline is None:
         return
+    from .vision.model_manager import model_manager
+
     while True:
-        if manager.active_connections and latest_vision_update:
+        if manager.active_connections:
             await manager.broadcast({
                 "type": "vision_update",
-                "data": {**latest_vision_update, "capture_health": vision_pipeline.capture_health()},
+                "data": {
+                    **latest_vision_update,
+                    "model_manager": model_manager.get_status(),
+                    "capture_health": vision_pipeline.capture_health(),
+                },
             })
         await asyncio.sleep(0.5)
 
@@ -742,9 +772,15 @@ async def set_crowd_model(request: CrowdModelSelection):
             raise HTTPException(status_code=409, detail="Stop the capture or replay before changing the crowd detector")
         try:
             status = await asyncio.to_thread(vision_pipeline.set_crowd_model, request.mode)
+            from .vision.model_manager import model_manager
+
+            if model_manager.device.startswith("cuda:"):
+                result = await asyncio.to_thread(vision_pipeline.initialize)
+                if not result["loaded"]:
+                    raise RuntimeError(result["unavailable"]["crowd"])
+                status = vision_pipeline.crowd_model_status()
         except (OSError, ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        from .vision.model_manager import model_manager
 
         latest_vision_update = {"stream_status": "idle", "fps": 0, "crowd_model": status["mode"]}
         return {"status": "selected", **status, "model_manager": model_manager.get_status()}
@@ -817,9 +853,10 @@ async def _replay_candidate(path, camera_id, candidate, active):
         video_digest = await asyncio.to_thread(_hash_video, path)
         await vision_pipeline.scan_videos([path], camera_id)
         if vision_pipeline.stream_status != "ended":
+            detail = vision_pipeline.capture_health().get("replay_error")
             latest_vision_update = {**latest_vision_update, "pilot_replay": {
                 "status": "error",
-                "detail": "Replay did not finish. Check the recording, camera binding, and model configuration.",
+                "detail": detail or "Replay did not finish. Check the recording, camera binding, and model configuration.",
             }}
             return
         if not all(candidate.calls.values()):
@@ -1053,6 +1090,7 @@ async def spawn_agents_endpoint(request: SpawnRequest):
     if sim_engine.shadow_mode:
         raise HTTPException(status_code=409, detail="Simulation controls are disabled in shadow mode")
     spawned = _spawn_manual(request.count)
+    await _refresh_paused_snapshot()
     return {"status": "success", "spawned": spawned, "total_agents": len(sim_engine.agents)}
 
 @app.post("/simulation/clear")
@@ -1061,6 +1099,7 @@ async def clear_agents():
         raise HTTPException(status_code=409, detail="Simulation controls are disabled in shadow mode")
     sim_engine.agents.clear()
     sim_engine.suggested_routes.clear()
+    await _refresh_paused_snapshot()
     return {"status": "success", "total_agents": 0}
 
 @app.get("/simulation/state")
@@ -1101,6 +1140,7 @@ class DivertRequest(BaseModel):
 @app.post("/gates/control")
 async def control_gate(request: GateControlRequest):
     applied = sim_engine.actuate_gate(request.gate_id, request.action, request.rate)
+    await _refresh_paused_snapshot()
     return {"status": "success" if applied else _gate_status(applied),
             "gate_id": request.gate_id, "action": request.action}
 
@@ -1112,6 +1152,7 @@ async def resolve_alert(request: ResolveAlertRequest):
     for alert in sim_engine.alerts:
         if alert.alert_id == request.alert_id:
             alert.resolved = True
+            await _refresh_paused_snapshot()
             break
     return {"status": "success", "alert_id": request.alert_id}
 
@@ -1147,12 +1188,13 @@ async def get_ingress():
         return {"enabled": False, "config": {"profile_type": "unavailable"},
                 "current_rate_per_sec": 0, "current_rate_per_hour": 0, "curve": []}
     hour = model.hour_at(sim_engine.sim_time)
+    current_rate = model.rate_at(sim_engine.sim_time) if sim_engine.auto_ingress else 0.0
     return {
         "enabled": sim_engine.auto_ingress,
         "config": {"profile_type": "simulation_demo", **model.describe()},
         "clock_hour": round(hour, 2),
-        "current_rate_per_sec": round(model.rate_at(sim_engine.sim_time), 3),
-        "current_rate_per_hour": round(model.rate_at(sim_engine.sim_time) * 3600, 1),
+        "current_rate_per_sec": round(current_rate, 3),
+        "current_rate_per_hour": round(current_rate * 3600, 1),
         "curve": model.curve,
     }
 
@@ -1212,6 +1254,7 @@ async def set_autopilot(request: AutopilotConfigRequest):
     if sim_engine.shadow_mode:
         return {"status": "shadow", **ap.status(), "log": ap.recent(100)}
     ap.set_config(enabled=request.enabled, wait_sec=request.wait_sec, sim_time=sim_engine.sim_time)
+    await _refresh_paused_snapshot()
     return {**ap.status(), "log": ap.recent(100)}
 
 @app.post("/api/autopilot/ack")
@@ -1219,6 +1262,7 @@ async def ack_autopilot():
     """Mark everything in the activity log as read."""
     ap = sim_engine.autopilot
     ap.acknowledge()
+    await _refresh_paused_snapshot()
     return {**ap.status(), "log": ap.recent(100)}
 
 class SpeedControlRequest(BaseModel):
@@ -1229,7 +1273,9 @@ async def set_speed(request: SpeedControlRequest):
     """Set simulation speed multiplier."""
     if sim_engine.shadow_mode:
         return {"status": "shadow", "speed": 1.0}
+    was_paused = sim_engine.sim_speed == 0
     sim_engine.set_sim_speed(request.speed)
+    await _refresh_paused_snapshot(was_paused=was_paused)
     return {"status": "success", "speed": sim_engine.sim_speed}
 
 if __name__ == "__main__":

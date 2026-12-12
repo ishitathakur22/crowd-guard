@@ -33,6 +33,42 @@ from backend.rng import Rng  # noqa: E402
 DAY = 24 * 3600
 
 
+def test_pause_arrivals_refreshes_forecast_without_new_arrivals(monkeypatch):
+    from backend.simulation import SimulationEngine
+
+    engine = SimulationEngine(seed=11, device="cpu")
+    engine.spawn_agents(20)
+    engine.prediction_interval = 10**9
+    forecasts = []
+
+    def forecast(*args, **kwargs):
+        forecasts.append(kwargs["allow_demo_arrivals"])
+        return []
+
+    monkeypatch.setattr(engine.prediction_engine, "forecast", forecast)
+    engine.auto_ingress = False
+    engine.update()
+    engine.auto_ingress = True
+    engine.update()
+
+    assert forecasts == [False, True]
+
+
+def test_paused_demo_ingress_reports_zero_live_rate(monkeypatch):
+    import asyncio
+
+    from backend import main
+    from backend.simulation import SimulationEngine
+
+    engine = SimulationEngine(seed=11, device="cpu")
+    monkeypatch.setattr(main, "sim_engine", engine)
+    assert asyncio.run(main.get_ingress())["current_rate_per_hour"] > 0
+    asyncio.run(main.set_ingress(main.IngressConfigRequest(enabled=False)))
+    paused = asyncio.run(main.get_ingress())
+    assert not paused["enabled"]
+    assert paused["current_rate_per_sec"] == paused["current_rate_per_hour"] == 0
+
+
 def model(**kw):
     kw.setdefault("rng", Rng(1))
     return ArrivalModel(**kw)

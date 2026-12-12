@@ -46,7 +46,7 @@ def demo(monkeypatch, local):
     monkeypatch.setattr(main, "PILOT_MODE", False)
     monkeypatch.setattr(main, "vision_pipeline", None)
     monkeypatch.setattr(main, "camera_registry", None)
-    state = SimpleNamespace(agents=[object()], shadow_mode=False, width=1, height=1, grid=[[0]],
+    state = SimpleNamespace(agents=[object()], shadow_mode=False, sim_speed=1.0, width=1, height=1, grid=[[0]],
                             gate_objects=[], exits=[], concessions=[], signs=[], suggested_routes={})
 
     def spawn(count):

@@ -69,6 +69,8 @@ The optional SmolVLM2 runtime depends on DiskCache. CrowdGuard disables the mode
 
 SmolVLM2 periodically describes a frame from the live camera on the installed device. The dashboard displays each description with its capture time. The CUDA VLM runs in a separate local process from PyTorch. YOLO uses the first visible CUDA device when available and falls back to CPU when PyTorch cannot see CUDA. ByteTrack associates tracks on CPU. Set `CROWD_VISION_DEVICE` to `cpu` or a CUDA ordinal to override YOLO placement. If setup reports a VLM failure, rerun setup and choose **Y** to retry. To disable a previously enabled installation, remove `weights/.live-vlm` and restart the server.
 
+Local video scans sample a scene description about every 15 seconds of video. The dashboard labels each description with elapsed video time and keeps the last description after a completed scan. The Activity Log setting applies to live-camera notes.
+
 If the pilot uses scene descriptions, save timestamped notes locally for operator review. [Record scene notes](pilot-scene-notes.md)
 
 To run the Stanford-trained person detector alongside the embedded camera models, copy the `best.pt` from export `job-1-9766cfd87174` to `weights/crowdguard-person.pt` and restart CrowdGuard. The server verifies this specific checkpoint and starts it automatically with capture. **Custom surveillance detector** shows its per-frame count. Crowd totals, tracks, and alerts continue to use the primary detector's observations. A failed supplemental detector leaves primary capture running.
@@ -156,6 +158,8 @@ Record shadow advisories, coverage changes and camera fallback from the local da
 Preview live or recorded shadow advisory payloads before connecting an approved receiver. [Shadow advisory delivery](pilot-alert-delivery.md)
 
 The Vision Capture panel and `/api/vision/status` report processed frames, failed reads, reconnect attempts and successful reopens, and the age of the last processed frame. Counts accumulate across reconnects and reset for a new capture run or replay clip. Processing p95 uses up to 120 recent observations. For a live camera, the clock starts when the main process receives a decoded frame from the worker and ends when the observation is ready. For paced replay, it starts at the scheduled media time. Measure full camera-to-dashboard latency and hardware frame drops separately during the field test.
+
+For recordings without a declared frame count, CrowdGuard checks the decoded frames with FFmpeg. Put `ffmpeg` on the server's PATH or set `CROWDGUARD_FFMPEG` to its executable path. If the check fails or cannot run, the dashboard reports an error. If both decoders agree, the replay is marked `unverified` because a recording cut at a valid frame boundary can still decode cleanly. Pilot verification requires a confirmed replay completion.
 
 Live capture runs OpenCV in a local worker process. It allows up to eight seconds to open a source and two seconds for a frame. A stalled read disconnects the current session and clears its observations. CrowdGuard stops and reaps that worker before reopening the source with a fresh tracking session. An initial open that fails reports an error so the operator can retry. Local file replay keeps its decoded media clock.
 
