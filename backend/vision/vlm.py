@@ -124,8 +124,16 @@ class LiveSceneVLM:
             raise ValueError("SmolVLM2 device must be cpu or cuda")
         self.model = None
         self._process = None
+        self._worker_ready = False
         if self.device == "cuda":
             atexit.register(self._close_worker)
+
+    @property
+    def loaded(self):
+        if self.device == "cpu":
+            return self.model is not None
+        worker = self._process
+        return self._worker_ready and worker is not None and worker.poll() is None
 
     def describe(self, frame):
         """Run one image prompt. The calling pipeline serializes requests."""
@@ -164,7 +172,9 @@ class LiveSceneVLM:
             reply = json.loads(line)
             if "error" in reply:
                 raise RuntimeError(reply["error"])
-            return reply["summary"]
+            summary = reply["summary"]
+            self._worker_ready = True
+            return summary
         except Empty as exc:
             self._close_worker()
             raise RuntimeError("SmolVLM2 GPU inference timed out") from exc
@@ -180,6 +190,7 @@ class LiveSceneVLM:
         replies.put(None)
 
     def _close_worker(self):
+        self._worker_ready = False
         process, self._process = self._process, None
         if process is None:
             return

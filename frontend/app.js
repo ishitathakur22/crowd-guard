@@ -1520,11 +1520,11 @@ if (btnPickFiles) {
                     });
                     updateFileListUI();
                 }
-                btnPickFiles.textContent = '📁 Add Files';
+                btnPickFiles.textContent = '📁 PC Files';
             })
             .catch(err => {
                 console.error(err);
-                btnPickFiles.textContent = '📁 Add Files';
+                btnPickFiles.textContent = '📁 PC Files';
             });
     });
 }
@@ -1540,11 +1540,11 @@ if (btnPickFolder) {
                     if (!selectedVideoPaths.includes(data.path)) selectedVideoPaths.push(data.path);
                     updateFileListUI();
                 }
-                btnPickFolder.textContent = '📂 Add Folder';
+                btnPickFolder.textContent = '📂 PC Folder';
             })
             .catch(err => {
                 console.error(err);
-                btnPickFolder.textContent = '📂 Add Folder';
+                btnPickFolder.textContent = '📂 PC Folder';
             });
     });
 }
@@ -1558,6 +1558,31 @@ if (btnClearFiles) {
         if (pathInput) pathInput.value = '';
     });
 }
+
+const uploadVideo = document.getElementById('upload-video');
+const btnUploadVideo = document.getElementById('btn-upload-video');
+btnUploadVideo?.addEventListener('click', () => uploadVideo.click());
+uploadVideo?.addEventListener('change', async () => {
+    const file = uploadVideo.files[0];
+    uploadVideo.value = '';
+    if (!file) return;
+    if (!file.size || file.size > 512 * 1024 * 1024) {
+        visionCommandStatus.textContent = 'Choose a non-empty video up to 512 MiB.';
+        return;
+    }
+    const params = new URLSearchParams({ extension: file.name.slice(file.name.lastIndexOf('.')) });
+    const cameraId = cameraIdInput.value.trim();
+    if (cameraId) params.set('camera_id', cameraId);
+    btnUploadVideo.disabled = true;
+    visionCommandStatus.textContent = 'Uploading to the GPU PC…';
+    try {
+        await runVisionCommand(`/api/vision/upload?${params}`, {
+            headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+        }, ['scanning'], '');
+    } finally {
+        btnUploadVideo.disabled = false;
+    }
+});
 
 const btnScanVideo = document.getElementById('btn-scan-video');
 const videoPathInput = document.getElementById('video-path-input');
@@ -1578,7 +1603,7 @@ if (btnScanVideo) {
         btnScanVideo.disabled = true;
         visionCommandStatus.textContent = 'Starting replay…';
         await runVisionCommand('/api/vision/scan-video', captureOptions({ paths: allPaths }),
-            ['scanning'], 'Replay started. Waiting for a calibrated frame.');
+            ['scanning'], '');
         btnScanVideo.disabled = false;
     });
 }
@@ -1759,6 +1784,18 @@ function updateVisionDashboard(data) {
 
     const healthEl = document.getElementById('vision-capture-health');
     const health = data.capture_health;
+    const replayStatus = document.getElementById('vision-replay-status');
+    if (replayStatus) {
+        let message = '';
+        if (health?.source === 'replay' && data.stream_status !== 'stopped') {
+            if (health.replay_error) message = health.replay_error;
+            else if (data.stream_status === 'ended') message = `Replay complete. ${health.processed_frames} frames processed.`;
+            else if (data.stream_status === 'connecting') message = 'Starting video analysis…';
+            else if (data.stream_status === 'streaming') message = 'Analyzing video…';
+        }
+        if (replayStatus.textContent !== message) replayStatus.textContent = message;
+        replayStatus.hidden = !message;
+    }
     updateMetricDepthStatus(health?.metric_depth, health?.source);
     if (healthEl) {
         healthEl.hidden = !health?.source;
@@ -1797,9 +1834,6 @@ function updateVisionDashboard(data) {
             html += `<span class="vision-det-label" style="color:${color}">● ${escapeHtml(label)}</span>`;
             html += `<span class="vision-det-count">${Number(count)}</span></div>`;
         }
-        if (health?.replay_error) {
-            html += `<div class="vision-det-row">${escapeHtml(health.replay_error)}</div>`;
-        }
         if (health?.surveillance?.error) {
             html += `<div class="vision-det-row">Custom surveillance detector unavailable. ${escapeHtml(health.surveillance.error)}</div>`;
         }
@@ -1829,6 +1863,10 @@ function updateVisionDashboard(data) {
                 const title = info.loaded ? `${escapeHtml(info.device)} | VRAM: ${Number(info.vram_mb)} MB | Latency: ${Number(info.last_inference_ms)} ms` : 'Not loaded';
                 html += `<span title="${title}" style="color:${color};margin-right:8px;font-size:0.7rem;cursor:help;">${icon} ${escapeHtml(name)}</span>`;
             }
+            if (health?.scene_model) {
+                const { loaded, device } = health.scene_model;
+                html += `<span style="color:${loaded ? '#22c55e' : '#64748b'}">${loaded ? '●' : '○'} SmolVLM2 (${escapeHtml(device.toUpperCase())})</span>`;
+            }
             modelEl.innerHTML = html;
         }
 
@@ -1837,8 +1875,8 @@ function updateVisionDashboard(data) {
             const barEl = document.getElementById('vram-bar');
 
             if (mm.gpu_available) {
-                spanEl.textContent = `Vision models (${mm.device}): ${mm.models_vram_mb} MB VRAM`;
-                spanEl.title = `Process allocation ${mm.used_vram_mb} MB / ${mm.total_vram_mb} MB`;
+                spanEl.textContent = `Detectors (${mm.device}): ${mm.models_vram_mb} MB VRAM`;
+                spanEl.title = `PyTorch allocation ${mm.used_vram_mb} MB / ${mm.total_vram_mb} MB. SmolVLM2 runs separately.`;
                 const pct = Math.min(100, (mm.models_vram_mb / mm.total_vram_mb) * 100);
                 if (barEl) {
                     barEl.style.width = pct + '%';
@@ -2006,6 +2044,13 @@ async function checkConfig() {
                 if (pVision) pVision.style.display = 'none';
                 if (pDetections) pDetections.style.display = 'none';
             } else {
+                if (cfg.vision_mode === 'upload') {
+                    for (const id of ['btn-vision-start', 'btn-pick-files', 'btn-pick-folder', 'btn-clear-files',
+                        'btn-scan-video', 'video-path-input', 'video-file-list']) {
+                        const localControl = document.getElementById(id);
+                        if (localControl) localControl.style.display = 'none';
+                    }
+                }
                 refreshCrowdModel();
             }
         }

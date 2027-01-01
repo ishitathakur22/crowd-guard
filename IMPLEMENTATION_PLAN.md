@@ -77,7 +77,7 @@ The first security review and simulation optimization pass landed in `96f5b77`. 
 | `backend/main.py` acknowledges `POST /ingest/vision` without applying its observations. The detector adapter reads tracked boxes by positional columns, and the tracker depends on an installed default. | Fix and test the producer-to-engine path before measuring detection or tracking quality. |
 | `backend/simulation.py` has an unused additive `combined_density()`. The simulation tick and continuum forecaster both gate forecast execution on simulated agents. | An observed-density argument alone cannot enable a camera-only forecast. Fix both entry conditions and prevent double-counting. |
 | The default floor plan has fixed coordinates. The simulator and forecaster distribute arrivals across gates differently. | Add a measured venue configuration and use one per-gate arrival provider in both paths. |
-| The UI treats a WebSocket connection as live and derives recommendations separately from backend forecast warnings. Render also requests Python 3.11.9 while the pinned NumPy requires 3.12 or newer. | Separate transport status from observation status, share warning IDs, and verify a clean deployment environment. |
+| The UI treats a WebSocket connection as live and derives recommendations separately from backend forecast warnings. | Separate transport status from observation status, share warning IDs, and verify a clean deployment environment. |
 
 ## Sequence and ownership
 

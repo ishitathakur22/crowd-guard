@@ -1,12 +1,15 @@
 # Crowd Guard
 
+**[Open the CrowdGuard dashboard](https://aniketsidhu425--crowdguard-web.us-east.modal.run)** · Password required
+
+The dashboard runs on Modal CPUs and may take a moment to start. Keep the tab open during video analysis. Close all dashboard tabs when finished so the service can scale down after 60 seconds of inactivity.
+
 CrowdGuard simulates pedestrian movement and forecasts crowd density. A local shadow pilot can seed that forecast from one calibrated camera or replay and show where the dashboard has observation coverage.
 
 ---
 
 ## Table of Contents
 
-- [Live Demo](#live-demo)
 - [Architecture & Simulation Pipeline](#architecture--simulation-pipeline)
 - [Features & Engine Highlights](#features--engine-highlights)
 - [Tech Stack](#tech-stack)
@@ -20,16 +23,9 @@ CrowdGuard simulates pedestrian movement and forecasts crowd density. A local sh
   - [Test Suite](#test-suite)
   - [Per-Stage Latency & CUDA GPU Benchmarks](#per-stage-latency--cuda-gpu-benchmarks)
   - [Trajectory Recording & Forecast Accuracy](#trajectory-recording--forecast-accuracy)
-- [Deploy on Render](#deploy-on-render)
+- [Private Windows deployment](#private-windows-deployment)
+- [Modal deployment and access](docs/modal.md)
 - [Project Structure](#project-structure)
-
----
-
-## Live Demo
-
-**[https://crowd-guard-mavt.onrender.com](https://crowd-guard-mavt.onrender.com)**
-
-The public demo uses synthetic pedestrians, gate controls, and Autopilot with vision disabled. Use the local pilot profile for camera input.
 
 ---
 
@@ -77,7 +73,7 @@ flowchart LR
 | Layer | Technologies |
 | :--- | :--- |
 | **Backend** | Python 3.12+, FastAPI (`0.165.0`), Uvicorn (`0.54.0`), WebSockets (`17.4`), NumPy (`2.5.5`), Pydantic (`2.14.4`), optional native Rust kernels (`rust/crowdguard-sim`) |
-| **Compute & AI / Vision** | PyTorch (`2.13.0`, CUDA 12.6 / CPU / MPS) for CUDA physics/density simulation and vision inference (`torchvision`, `ultralytics` `8.4.219`, YOLOv8n/s, optional YOLO26n-P2 CrowdHuman, `opencv-python`, `huggingface-hub`). VLM experiments require a separate `llama-cpp-python` installation. |
+| **Compute & AI / Vision** | PyTorch (`2.13.0`, CUDA 12.6 / CPU / MPS) for CUDA physics/density simulation and vision inference (`torchvision`, `ultralytics` `8.4.219`, YOLOv8n/s, optional YOLO26n-P2 CrowdHuman, `opencv-python`, `huggingface-hub`). The private Windows setup installs the CUDA build of `llama-cpp-python` for SmolVLM2. |
 | **Vision Tracking** | ByteTrack (via Ultralytics `model.track()` with `lap==0.5.14`) |
 | **Frontend** | Vanilla HTML/CSS/JS with Canvas API |
 | **Testing & Benchmarks** | `pytest`, simulation replay fixtures, venue replay scoring, a per-stage latency profiler, and an ensemble evaluator |
@@ -88,7 +84,7 @@ flowchart LR
 
 ### Prerequisites
 
-- **Python 3.12+**. Render uses 3.12.16.
+- **Python 3.12+**.
 - **Edge vision**. Use CPU or an available accelerator. The Windows and Linux CUDA profiles require a driver compatible with CUDA 12.6.
 
 ### Installation & Setup
@@ -100,8 +96,9 @@ Run one setup profile from the repository root. The edge vision profiles also do
 | Simulation only | `.\setup.bat --simulation-only` | `./setup.sh` |
 | Edge vision (CPU or Apple MPS) | `.\setup.bat --cpu` | `./setup.sh --vision` |
 | Edge vision (CUDA 12.6) | `.\setup.bat --cuda` | `./setup.sh --cuda` on Linux |
+| [Private GPU PC with scene descriptions](docs/windows-private.md) | `.\setup.bat --private` | Windows only |
 
-The simulation profile uses `requirements-deploy.txt`. The edge profile adds `requirements.txt`. See the [deployment and edge pilot runbook](docs/edge-pilot.md) for the smoke test and pilot startup commands.
+The simulation profile uses `requirements-core.txt`. The edge profile adds `requirements.txt`. See the [deployment and edge pilot runbook](docs/edge-pilot.md) for the smoke test and pilot startup commands.
 
 ### Running the Server
 
@@ -111,6 +108,7 @@ Setup verifies the published SHA-256 digests of the default YOLO checkpoints bef
 
 | Mode | Command | Host / Port | Notes |
 | :--- | :--- | :--- | :--- |
+| **Private Windows GPU** | `.\start-private.bat` | `127.0.0.1:8001` | Requires FFmpeg, CUDA detectors and CUDA SmolVLM2 |
 | **Windows development** | `.\start.bat` | `127.0.0.1:8001` | Reloads on edits; auto-selects CUDA GPU when available |
 | **Windows CPU mode** | `.\start-cpu.bat` | `127.0.0.1:8001` | Sets `CROWD_VISION_DEVICE=cpu` and `CROWD_SIM_DEVICE=cpu` |
 | **macOS / Linux development** | `./start.sh` | `127.0.0.1:8001` | Reloads on edits |
@@ -152,7 +150,7 @@ http://localhost:8001/static/index.html
 
 ### 1. AI Vision Pipeline (Local Only)
 
-Follow the [edge pilot runbook](docs/edge-pilot.md) to calibrate the camera. The dashboard's file picker can preview local clips. Use the calibrated camera ID on the replay request to fuse observations for a clip from that camera. The status shows source, observation age and calibration coverage.
+Follow the [edge pilot runbook](docs/edge-pilot.md) to calibrate the camera. Use **Upload & scan from this device** for a browser recording up to 512 MiB or **PC Files** for clips on the server. Enter the calibrated camera ID to fuse observations from that camera. The status shows source, observation age and calibration coverage.
 
 ### 2. Simulation & Digital Twin
 - Click **Spawn** to manually add synthetic agents to the simulation.
@@ -237,30 +235,11 @@ Use `scripts/fit_sfm.py` with measured pedestrian trajectories to test fitted mo
 
 ---
 
-## Deploy on Render
+## Private Windows deployment
 
-Live deployment: **[https://crowd-guard-mavt.onrender.com](https://crowd-guard-mavt.onrender.com)**
+Run CrowdGuard on a Windows NVIDIA PC with `setup.bat --private` and `start-private.bat`. The [private deployment guide](docs/windows-private.md) covers installation, GPU checks, browser uploads and sharing results without remote access. Keep port 8001 on loopback.
 
-The `render.yaml` blueprint defines a simulation-only Python web service.
-
-### Deployment Steps
-
-1. Fork or push this repository to your GitHub account.
-2. Sign in to [Render](https://render.com) and navigate to **Blueprints → New Blueprint Instance**.
-3. Connect your GitHub repository. Render will detect `render.yaml` and configure the service automatically:
-
-   | Setting | Value |
-   | :--- | :--- |
-   | **Environment** | Python |
-   | **Plan** | Free |
-   | **Build Command** | `python -m pip install -r requirements-deploy.txt && python -m pip check` |
-   | **Start Command** | `python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT` |
-   | **Health Check Path** | `/ready` |
-   | **Environment Variables** | `PYTHON_VERSION=3.12.16`, `ENABLE_VISION=0` |
-
-4. Click **Apply**. Once deployed, open the assigned `https://<service-name>.onrender.com` URL to view the live simulation.
-
-Review the deployment smoke job on GitHub and run the same check locally when changing the runtime. [Deployment CI](docs/deployment-ci.md) · [Local release check](docs/edge-pilot.md#simulation-only-release-check)
+[Automated checks](docs/ci.md) · [Simulation smoke test](docs/edge-pilot.md#simulation-only-release-check)
 
 ---
 
@@ -299,13 +278,13 @@ crowd-guard/
 │   ├── record_trajectory.py  # Deterministic simulation trajectory recorder
 │   ├── record_hotspot.py     # High-density recorder that reaches LoS E
 │   ├── rust_sim_parity.py    # Native Rust kernel parity verification against Python
-│   └── smoke_deploy.py       # Headless deployment smoke check (HTTP + WebSocket)
+│   └── smoke_simulation.py   # Simulation smoke check (HTTP + WebSocket)
 ├── tests/                    # Python regression & CUDA GPU parity tests
 ├── weights/                  # Downloaded AI model weights (populated by download_models.py)
 ├── download_models.py        # Downloads YOLOv8n/s (+ optional YOLO26n CrowdHuman & SmolVLM2)
-├── render.yaml               # Render free-tier deployment blueprint
 ├── requirements.txt          # Pinned local dependencies (including vision/GPU stack)
-├── requirements-deploy.txt   # Pinned headless deployment dependencies (simulation-only)
+├── requirements-core.txt     # Shared simulation dependencies
 ├── setup.bat / setup.sh      # Automated environment & model setup scripts
+├── start-private.bat         # Private Windows GPU server
 └── start.bat / start-cpu.bat / start.sh  # Server launchers (GPU / CPU / macOS-Linux)
 ```

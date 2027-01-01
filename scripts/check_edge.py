@@ -82,7 +82,7 @@ def installed_version(name):
 def inspect_packages():
     pins = {
         name: pin
-        for requirements in ("requirements.txt", "requirements-deploy.txt")
+        for requirements in ("requirements.txt", "requirements-core.txt")
         for line in (ROOT / requirements).read_text(encoding="utf-8").splitlines()
         if not line.startswith(("#", "-")) and "==" in line
         for name, pin in [line.split("==", maxsplit=1)]

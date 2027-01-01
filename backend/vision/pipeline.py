@@ -277,6 +277,16 @@ class VisionPipeline:
                 "device": model_manager.device,
             }
 
+    def warm_cuda_scene_model(self):
+        """Run a private startup probe without publishing a synthetic scene."""
+        import numpy as np
+
+        if self._scene_model is None or self._scene_model.device != "cuda":
+            raise RuntimeError("CUDA scene descriptions required. Run setup.bat --private.")
+        image = np.zeros((224, 224, 3), dtype=np.uint8)
+        image[48:176, 48:176] = (0, 0, 255)
+        self._scene_model.describe(image)
+
     def _selected_workers(self):
         if self.pilot_runtime is not None and self.pilot_runtime.detector is not None:
             return {**self.workers, "crowd": self.pilot_runtime.detector}
@@ -416,8 +426,11 @@ class VisionPipeline:
         samples = sorted(self._capture_latency_ms)
         p95 = round(samples[ceil(0.95 * len(samples)) - 1], 1) if samples else None
         surveillance = self.workers.get("surveillance")
+        scene = self._scene_model
         return {
             "source": self._capture_source,
+            "scene_model": {"device": scene.device, "loaded": scene.loaded}
+            if isinstance(scene, LiveSceneVLM) else None,
             "processed_frames": self._processed_frames,
             "read_failures": self._read_failures,
             "replay_error": self._replay_error,

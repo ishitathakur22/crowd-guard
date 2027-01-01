@@ -10,7 +10,7 @@ cargo test --locked
 cargo build --locked --release
 Pop-Location
 .\.venv\Scripts\python.exe scripts\rust_sim_parity.py --library rust/crowdguard-sim/target/release/crowdguard_sim.dll --output runs/rust-sim-parity.json
-.\.venv\Scripts\python.exe scripts\smoke_deploy.py --check-reference tests/fixtures/rust_api_reference.json
+.\.venv\Scripts\python.exe scripts\smoke_simulation.py --check-reference tests/fixtures/rust_api_reference.json
 ~~~
 
 The replay compares a seeded simulation with gate controls and a camera replay with overlapping coverage and handoff. The transport check compares the default simulation server’s routes and WebSocket message shapes with the Python reference. Its `--fixture-port` option sends control commands to a disposable loopback instance.

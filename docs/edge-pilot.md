@@ -2,29 +2,29 @@
 
 ## Simulation-only release check
 
-Use Python 3.12.16 to reproduce the Render runtime. Verify the selected interpreter's version, then create a fresh virtual environment from the repository root. [Python security release](https://www.python.org/downloads/release/python-31216/)
+Use Python 3.12.16 to reproduce the CI environment. Verify the selected interpreter's version, then create a fresh virtual environment from the repository root. [Python security release](https://www.python.org/downloads/release/python-31216/)
 
 **Windows PowerShell**
 
 ```powershell
-py -3.12 -m venv .venv-deploy
-.\.venv-deploy\Scripts\python.exe -m pip install -r requirements-deploy.txt
-.\.venv-deploy\Scripts\python.exe -m pip check
-.\.venv-deploy\Scripts\python.exe scripts/smoke_deploy.py
+py -3.12 -m venv .venv-core
+.\.venv-core\Scripts\python.exe -m pip install -r requirements-core.txt
+.\.venv-core\Scripts\python.exe -m pip check
+.\.venv-core\Scripts\python.exe scripts/smoke_simulation.py
 ```
 
 **macOS or Linux**
 
 ```bash
-python3.12 -m venv .venv-deploy
-./.venv-deploy/bin/python -m pip install -r requirements-deploy.txt
-./.venv-deploy/bin/python -m pip check
-./.venv-deploy/bin/python scripts/smoke_deploy.py
+python3.12 -m venv .venv-core
+./.venv-core/bin/python -m pip install -r requirements-core.txt
+./.venv-core/bin/python -m pip check
+./.venv-core/bin/python scripts/smoke_simulation.py
 ```
 
 The smoke test starts the ASGI app on an ephemeral loopback port with vision disabled. It waits for `/ready` to confirm the simulation has completed a tick, then checks `/health`, configuration, state, and an advancing WebSocket stream. It stops the server at the end.
 
-Use `/ready` for the Render health check. It returns HTTP 503 during startup, after a failed tick, when a core task has stopped, or after 15 seconds without a completed tick or paused-loop update. An intentional pause stays ready while the loop is responsive. `/health` remains available as a process check. Both endpoints omit venue and observation data.
+Use `/ready` to check simulation readiness. It returns HTTP 503 during startup, after a failed tick, when a core task has stopped, or after 15 seconds without a completed tick or paused-loop update. An intentional pause stays ready while the loop is responsive. `/health` remains available as a process check. Both endpoints omit venue and observation data.
 
 ## Local shadow pilot
 

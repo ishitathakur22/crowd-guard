@@ -1,5 +1,4 @@
-# CrowdGuard simulation-only deployment, Python 3.12 or later.
-# Keep the Render runtime compatible with these pins.
+# CrowdGuard core dependencies, Python 3.12 or later.
 
 numpy==2.5.5
 pydantic==2.14.4

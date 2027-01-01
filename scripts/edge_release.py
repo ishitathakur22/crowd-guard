@@ -39,7 +39,7 @@ def git_info():
 
 def runtime_versions():
     packages = {"llama-cpp-python"}
-    for name in ("requirements-deploy.txt", "requirements.txt"):
+    for name in ("requirements-core.txt", "requirements.txt"):
         for line in (ROOT / name).read_text(encoding="utf-8").splitlines():
             if match := re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==", line):
                 packages.add(match.group(1))

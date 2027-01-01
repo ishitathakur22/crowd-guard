@@ -150,10 +150,10 @@
                     <div style="display:flex; gap:4px; flex-wrap:wrap;">
                         <button id="btn-pick-files" class="btn"
                             style="font-size:0.68rem; padding:4px 8px; background:var(--bg-card); border:var(--glass-border); color:var(--text-primary); cursor:pointer; border-radius:4px;">📁
-                            Add Files</button>
+                            PC Files</button>
                         <button id="btn-pick-folder" class="btn"
                             style="font-size:0.68rem; padding:4px 8px; background:var(--bg-card); border:var(--glass-border); color:var(--text-primary); cursor:pointer; border-radius:4px;">📂
-                            Add Folder</button>
+                            PC Folder</button>
                         <button id="btn-clear-files" class="btn"
                             style="font-size:0.68rem; padding:4px 8px; background:var(--bg-card); border:var(--glass-border); color:var(--text-tertiary); cursor:pointer; border-radius:4px;">✕
                             Clear</button>
@@ -161,7 +161,10 @@
                             style="font-size:0.68rem; padding:4px 10px; margin-left:auto;">▶ Scan</button>
                     </div>
 
-                    <input type="text" id="video-path-input" placeholder="Or paste paths here (comma separated)"
+                    <input type="file" id="upload-video" accept=".mp4,.avi,.mkv,.mov,.wmv,.flv,.webm" hidden>
+                    <button type="button" class="btn primary" id="btn-upload-video"
+                        style="width:100%; margin-top:6px; font-size:0.72rem; padding:6px;">Upload &amp; scan from this device</button>
+                    <input type="text" id="video-path-input" placeholder="Or paste paths on the host PC"
                         style="width:100%; background:var(--bg-input); border:var(--glass-border); border-radius:4px; padding:4px 8px; color:var(--text-primary); font-size:0.65rem; outline:none; margin-top:4px;">
                 </div>
 
@@ -188,6 +191,7 @@
                 </div>
 
                 <p class="panel-detail" id="vision-command-status" role="status"></p>
+                <p class="panel-detail" id="vision-replay-status" role="status" hidden></p>
                 <p class="panel-detail" id="vision-scene-description" hidden></p>
                 <fieldset id="pilot-model-controls" hidden>
                     <legend>Pilot models</legend>
@@ -478,7 +482,7 @@
 
     <div class="tooltip" id="tooltip"></div>
 
-    <script src="app.js?v=10"></script>
+    <script src="app.js?v=13"></script>
 </body>
 
 </html>

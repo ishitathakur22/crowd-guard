@@ -157,7 +157,7 @@ def test_cuda_vlm_reuses_a_local_worker(tmp_path, monkeypatch):
     requests = StringIO()
     responses = StringIO('{"summary": "First description"}\n{"summary": "Second description"}\n')
     launches = []
-    process = SimpleNamespace(stdin=requests, stdout=responses, wait=lambda timeout: 0)
+    process = SimpleNamespace(stdin=requests, stdout=responses, wait=lambda timeout: 0, poll=lambda: None)
 
     def spawn(command, **options):
         launches.append(command)
@@ -166,11 +166,14 @@ def test_cuda_vlm_reuses_a_local_worker(tmp_path, monkeypatch):
     monkeypatch.setattr(vlm.subprocess, "Popen", spawn)
     worker = vlm.LiveSceneVLM(tmp_path, device="cuda")
     image = np.zeros((8, 8, 3), dtype=np.uint8)
+    assert not worker.loaded
     assert worker.describe(image) == "First description"
+    assert worker.loaded
     assert worker.describe(image) == "Second description"
     assert len(launches) == 1 and launches[0][-1] == str(tmp_path)
     assert requests.getvalue().count("data:image/jpeg;base64,") == 2
     worker._close_worker()
+    assert not worker.loaded
     assert requests.closed
 
 

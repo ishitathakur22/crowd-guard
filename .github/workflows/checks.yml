@@ -1,4 +1,4 @@
-name: Deployment smoke
+name: Application checks
 
 on:
   pull_request:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   simulation:
-    name: Simulation-only deployment
+    name: Simulation startup
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -20,21 +20,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          # Match the PYTHON_VERSION specified in render.yaml.
           python-version: '3.12.16'
-      - name: Install and verify deployment dependencies
+      - name: Install and verify core dependencies
         run: |
-          python -m venv .venv-deploy
-          .venv-deploy/bin/python -m pip install -r requirements-deploy.txt
-          .venv-deploy/bin/python -m pip check
+          python -m venv .venv-core
+          .venv-core/bin/python -m pip install -r requirements-core.txt
+          .venv-core/bin/python -m pip check
       - name: Verify simulation startup and dashboard transport
-        run: .venv-deploy/bin/python scripts/smoke_deploy.py --check-reference tests/fixtures/rust_api_reference.json
+        run: .venv-core/bin/python scripts/smoke_simulation.py --check-reference tests/fixtures/rust_api_reference.json
       - name: Verify native simulation kernel parity
         working-directory: rust/crowdguard-sim
         run: |
           cargo test --locked
           cargo build --release --locked
-          ../../.venv-deploy/bin/python ../../scripts/rust_sim_parity.py --library target/release/libcrowdguard_sim.so
+          ../../.venv-core/bin/python ../../scripts/rust_sim_parity.py --library target/release/libcrowdguard_sim.so
 
   pilot:
     name: Synthetic edge pilot
@@ -69,7 +68,7 @@ jobs:
         run: |
           .venv-pilot/bin/python -m pytest -q --junitxml=.venv-pilot/results.xml \
               tests/test_camera_ingestion.py tests/test_camera_registry.py tests/test_observation_fusion.py \
-              tests/test_pilot_models.py \
+              tests/test_pilot_models.py tests/test_private_windows.py tests/test_cloud_session.py tests/test_readiness.py \
             tests/test_multi_camera_fusion.py tests/test_multi_camera_api.py tests/test_replay_cameras.py \
             tests/test_publish_camera.py tests/test_live_metric_depth.py tests/test_metric_depth.py \
             tests/test_depth_worker.py tests/test_relay_live_advisories.py tests/test_smoke_pilot.py \

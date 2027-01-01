@@ -34,6 +34,7 @@
     "sim_speed",
     "sim_time_sec",
     "suggested_routes",
+    "tick_count",
     "total_agents",
     "total_rerouted",
     "zone_densities"
@@ -101,6 +102,7 @@
     "sim_speed",
     "sim_time_sec",
     "suggested_routes",
+    "tick_count",
     "total_agents",
     "total_rerouted",
     "zone_densities"

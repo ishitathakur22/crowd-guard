@@ -1,4 +1,5 @@
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -10,6 +11,7 @@ import hmac
 from hashlib import file_digest
 from ipaddress import ip_address
 import time
+import tempfile
 import os
 import json
 import logging
@@ -31,6 +33,7 @@ CAPTURE_STOP_TIMEOUT_SEC = 3.0
 SIMULATION_READINESS_MAX_AGE_SEC = 15.0
 CONTROL_BODY_LIMIT = 256 * 1024
 INGEST_BODY_LIMIT = 4 * 1024 * 1024
+VIDEO_UPLOAD_LIMIT = 512 * 1024 * 1024
 WS_COMMAND_LIMIT = 4096
 WS_SEND_TIMEOUT_SEC = 2.0
 FILE_PICKER_TIMEOUT_SEC = 120.0
@@ -57,7 +60,15 @@ LOG_SCENE_NOTES = os.environ.get("CROWDGUARD_LOG_SCENE_NOTES", "").strip().lower
 
 @asynccontextmanager
 async def lifespan(application):
-    if vision_pipeline is not None:
+    if os.environ.get("CROWDGUARD_PRIVATE_GPU") == "1":
+        if vision_pipeline is None:
+            raise RuntimeError("Private startup requires local vision. Check setup and unset CROWDGUARD_CAMERA_REGISTRY.")
+        result = await asyncio.to_thread(vision_pipeline.initialize)
+        if (not result["device"].startswith("cuda:") or result["unavailable"]
+                or not {"crowd", "traffic"}.issubset(result["models"])):
+            raise RuntimeError(f"CUDA detectors required. Run setup.bat --private. Got {result}")
+        await asyncio.to_thread(vision_pipeline.warm_cuda_scene_model)
+    elif vision_pipeline is not None:
         crowd_worker = getattr(vision_pipeline, "workers", {}).get("crowd")
         if crowd_worker is not None and crowd_worker.device.startswith("cuda:"):
             result = await asyncio.to_thread(vision_pipeline.initialize)
@@ -151,6 +162,7 @@ vision_pipeline = None
 camera_registry = None
 latest_vision_update = {}
 vision_lock = asyncio.Lock()
+upload_lock = asyncio.Lock()
 vision_task = None
 pilot_models = PilotModels(PILOT_MODELS_PATH) if PILOT_MODELS_PATH else None
 _pilot_active_loaded = False
@@ -229,6 +241,8 @@ def _origin_address(url):
 
 
 def _local_origin_allowed(connection):
+    if connection.scope.get("crowdguard_authenticated_session") is True:
+        return True
     if connection.client is None or not _loopback_address(connection.client.host):
         return False
     headers = connection.headers
@@ -310,6 +324,8 @@ async def readiness(request: Request):
 @app.get("/api/config")
 async def get_config():
     config = {"vision_enabled": bool(ENABLE_VISION and (vision_pipeline is not None or camera_registry is not None))}
+    if os.environ.get("CROWDGUARD_MODAL") == "1":
+        config["vision_mode"] = "upload"
     if camera_registry is not None:
         config["vision_mode"] = "external"
     return config
@@ -883,6 +899,57 @@ async def _replay_candidate(path, camera_id, candidate, active):
 
 @app.post("/api/vision/scan-video")
 async def scan_video(request: VideoScanRequest):
+    return await _start_video_scan(request)
+
+
+def _remove_upload(path: Path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Could not remove temporary replay %s", path)
+
+
+@app.post("/api/vision/upload", max_body_size=VIDEO_UPLOAD_LIMIT)
+async def upload_video(request: Request, extension: str, camera_id: str | None = Query(None, min_length=1, max_length=200)):
+    """Receive a single recording from an authorized dashboard browser."""
+    _require_local_vision()
+    if not ENABLE_VISION or vision_pipeline is None:
+        return DISABLED_VISION_MSG
+    from .vision.pipeline import VIDEO_EXTENSIONS
+
+    extension = extension.lower()
+    if extension not in VIDEO_EXTENSIONS or request.headers.get("content-type") != "application/octet-stream":
+        raise HTTPException(415, "Select a supported video file")
+    if upload_lock.locked():
+        raise HTTPException(409, "Another recording is uploading")
+    async with upload_lock:
+        path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="crowdguard-", suffix=extension, delete=False) as stream:
+                path = Path(stream.name)
+                size = 0
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > VIDEO_UPLOAD_LIMIT:
+                        raise HTTPException(413, "Upload exceeds 512 MiB")
+                    if chunk:
+                        await run_in_threadpool(stream.write, chunk)
+                if not size:
+                    raise HTTPException(422, "The recording is empty")
+            scan = VideoScanRequest(paths=[str(path)], camera_id=camera_id)
+            result = await _start_video_scan(scan, upload=path)
+            if result["status"] == "scanning":
+                path = None  # The replay task now owns the file.
+                result.pop("paths", None)
+            return result
+        except OSError as exc:
+            raise HTTPException(507, "Could not save the upload. Check free space on the host.") from exc
+        finally:
+            if path is not None:
+                _remove_upload(path)
+
+
+async def _start_video_scan(request: VideoScanRequest, *, upload: Path | None = None):
     global vision_task
     _require_local_vision()
     if not ENABLE_VISION or vision_pipeline is None:
@@ -934,6 +1001,8 @@ async def scan_video(request: VideoScanRequest):
             vision_pipeline.prepare()
             if candidate is None:
                 vision_task = asyncio.create_task(vision_pipeline.scan_videos(paths, request.camera_id))
+                if upload is not None:
+                    vision_task.add_done_callback(lambda _: _remove_upload(upload))
             else:
                 vision_task = asyncio.create_task(_replay_candidate(
                     paths[0], request.camera_id or "unbound-replay", candidate, active))

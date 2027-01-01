@@ -1,6 +1,6 @@
 # CrowdGuard edge vision dependencies. Install the matching pinned PyTorch
 # CPU/CUDA wheels first if using a platform-specific PyTorch index.
--r requirements-deploy.txt
+-r requirements-core.txt
 
 torch==2.13.0
 torchvision==0.28.0

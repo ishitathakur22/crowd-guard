@@ -31,7 +31,7 @@ fi
 }
 
 if [ "$mode" = "--simulation-only" ]; then
-    "$venv_python" -m pip install -r requirements-deploy.txt
+    "$venv_python" -m pip install -r requirements-core.txt
 else
     if [ "$platform" = "Linux" ]; then
         if [ "$mode" = "--cuda" ]; then

@@ -1,4 +1,4 @@
-"""Exercise a simulation-only deployment on a temporary loopback port."""
+"""Exercise the simulation server on a temporary loopback port."""
 
 import argparse
 import asyncio
@@ -88,7 +88,7 @@ async def local_server(*, capture_contract=False) -> dict | None:
     os.environ["ENABLE_VISION"] = "0"
     os.environ["CROWDGUARD_PILOT"] = "0"
     for name in ("CROWD_VENUE_LAYOUT", "CROWD_GATE_ARRIVALS", "CROWD_SFM_PROFILE",
-                 "CROWDGUARD_VISION_TOKEN"):
+                 "CROWDGUARD_VISION_TOKEN", "CROWDGUARD_PRIVATE_GPU"):
         os.environ.pop(name, None)
     config = uvicorn.Config(
         "backend.main:app",
@@ -133,7 +133,7 @@ async def main() -> None:
         differences = sorted(key for key in set(expected) | set(actual) if actual.get(key) != expected.get(key))
         if differences:
             raise RuntimeError(f"Simulation transport contract changed: {', '.join(differences)}")
-    print("Simulation-only deployment smoke passed (readiness, health, HTTP state, WebSocket tick).")
+    print("Simulation startup smoke passed (readiness, health, HTTP state, WebSocket tick).")
 
 
 if __name__ == "__main__":
