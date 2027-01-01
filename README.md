@@ -1,10 +1,10 @@
 # Crowd Guard
 
-**[Open the CrowdGuard dashboard](https://aniketsidhu425--crowdguard-web.us-east.modal.run)** · Password required
-
-The dashboard runs on Modal CPUs and may take a moment to start. Keep the tab open during video analysis. Close all dashboard tabs when finished so the service can scale down after 60 seconds of inactivity.
-
 CrowdGuard simulates pedestrian movement and forecasts crowd density. A local shadow pilot can seed that forecast from one calibrated camera or replay and show where the dashboard has observation coverage.
+
+**[Try Guest Mode](https://ishitathakur22.github.io/crowd-guard/)** · No sign-in required. Explore all 1,800 frames of the two-minute Shibuya Crossing analysis, jump between eight AI scene notes and try a separate Autopilot queue simulation. The replay shows anonymous positions and detection counts. It runs in your browser without the video file, live inference or Modal requests.
+
+**[Open Admin Mode](https://aniketsidhu425--crowdguard-web.us-east.modal.run)** · Password required. Authorized operators can upload videos, run CPU inference and use the full simulation controls. Keep the tab open during analysis. Close all tabs afterward so Modal can scale down after 60 seconds of inactivity.
 
 ---
 
@@ -25,6 +25,7 @@ CrowdGuard simulates pedestrian movement and forecasts crowd density. A local sh
   - [Trajectory Recording & Forecast Accuracy](#trajectory-recording--forecast-accuracy)
 - [Private Windows deployment](#private-windows-deployment)
 - [Modal deployment and access](docs/modal.md)
+- [Guest Mode on GitHub Pages](#guest-mode-on-github-pages)
 - [Project Structure](#project-structure)
 
 ---
@@ -234,6 +235,14 @@ The replay evaluator restores recorded geometry and cut times and compares each 
 Use `scripts/fit_sfm.py` with measured pedestrian trajectories to test fitted movement on held-out scenes. The venue validation guide shows how to export calibrated tracks, compare headcounts and gate arrivals, and score camera-seeded forecasts against independent annotations. [Venue validation](docs/venue-validation.md)
 
 ---
+
+## Guest Mode on GitHub Pages
+
+In the repository, open **Settings → Pages → Build and deployment** and choose **GitHub Actions** as the source. Push to `main` or run **Actions → Publish guest demo → Run workflow** on `main`. The guest link becomes available after the first successful deployment. The workflow publishes only the five static files in `guest/`. It never deploys the admin application.
+
+To preview locally, run `python -m http.server 8080 --bind 127.0.0.1 --directory guest` and open [the local guest page](http://127.0.0.1:8080/). Run `node --test tests/guest.test.cjs` for offline checks.
+
+The source clip is identified by SHA-256 in `guest/replay.json`. Each frame contains a vehicle count and pedestrian foot positions scaled to 0–1000 along each image axis. Counts represent detections per frame, not unique visitors. `guest/scenes.json` contains the precomputed SmolVLM2 notes at 15-second intervals. The gate example illustrates queue balancing using synthetic arrivals and cannot operate the admin dashboard. To rebuild just the position data from the same clip, run `python scripts/build_guest.py path/to/clip.mp4` in the project vision environment with the default detector weights installed.
 
 ## Private Windows deployment
 

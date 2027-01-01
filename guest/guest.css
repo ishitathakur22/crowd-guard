@@ -1,0 +1,38 @@
+:root{color-scheme:dark;--mint:#64edcb;--edge:#25404b}
+*{box-sizing:border-box}
+body{margin:0;background:#08131b;color:#edf6f8;font:16px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.wrap{width:min(1110px,94%);margin:auto}
+header{border-bottom:1px solid var(--edge)}
+header .wrap,.row,.intro{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header .wrap{height:70px;font-size:20px}
+.mark,small,b,.caption,.badge{color:var(--mint)}
+.badge{border:1px solid #30665d;padding:4px 12px;border-radius:30px;font-size:14px}
+.intro{margin:34px 0 22px;align-items:end}
+h1,h2,p{margin:0}
+h1{font-size:clamp(30px,5vw,50px);letter-spacing:-.045em;line-height:1.22}
+h2{font-size:19px;letter-spacing:-.02em}
+small{font:600 12px/2 monospace;letter-spacing:.1em}
+p,footer,#frame,label,.stats{color:#aac0cb;font-size:14px}
+.columns{display:grid;grid-template-columns:1.85fr 1fr;gap:18px}
+article{background:#10212c;border:1px solid var(--edge);padding:clamp(14px,2vw,24px);border-radius:16px}
+aside{display:flex;flex-direction:column;gap:18px}
+aside article:last-child{flex:1}
+svg{background:#081821;width:100%;display:block;border-radius:8px;margin:14px 0 8px}
+.caption{font-size:13px;margin-bottom:15px}
+.chart{height:48px;margin:6px 0 0}
+#seek,progress{width:100%;margin:0 0 14px;accent-color:var(--mint)}
+button,select{padding:10px 14px;background:#182f3b;color:#eefaff;border:1px solid #355565;border-radius:8px;cursor:pointer;font:600 14px system-ui}
+button:hover,button[aria-current=true]{border-color:var(--mint);color:var(--mint)}
+.primary,.primary:hover{background:var(--mint);color:#092421}
+.stats{display:grid;grid-template-columns:1fr 1fr;margin-top:12px}
+b{font-size:38px;display:block}
+#note{font-size:18px;min-height:125px;color:#eefaff}
+#chapters{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:15px 0}
+#chapters button{padding:9px 2px}
+p,.lab{margin-top:14px}
+.lab .columns{margin-top:22px;grid-template-columns:1fr 1fr}
+.lab .row{justify-content:start;margin-bottom:16px}
+.lab input{accent-color:var(--mint)}
+.lab label{margin-right:10px}
+footer{padding:25px 0 38px}
+@media(max-width:760px){.columns,.lab .columns{grid-template-columns:1fr}.intro{margin:20px 0}.intro p{margin:0}#note{min-height:0}.caption{font-size:12px}}

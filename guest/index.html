@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Shibuya Crossing · CrowdGuard Guest</title>
+<link rel="stylesheet" href="guest.css">
+<script defer src="guest.js"></script>
+</head>
+<body>
+<header><div class="wrap"><strong><span class="mark">◈</span> CrowdGuard</strong><span class="badge">Guest mode</span></div></header>
+<main class="wrap">
+<div class="intro"><div><small>TOKYO, JAPAN &nbsp; / &nbsp; RECORDED ANALYSIS</small>
+<h1>Shibuya Crossing</h1></div><p>02:00 &nbsp; / &nbsp; 1,800 frames &nbsp; / &nbsp; 15 fps</p></div>
+<p id="loading" role="status">Loading recorded detections…</p>
+<section id="replay" hidden>
+<div class="columns">
+<article>
+<div class="row"><h2>Pedestrian positions</h2><span id="frame"></span></div>
+<svg viewBox="0 0 800 450" role="img" aria-label="Pedestrian foot positions in the camera frame. Fading points show the preceding second.">
+<defs><pattern id="grid" width="50" height="50" patternUnits="userSpaceOnUse"><path d="M0 50V0H50" fill="none" stroke="#183743"/></pattern></defs>
+<rect width="800" height="450" fill="url(#grid)"/>
+<g id="points"></g></svg>
+<div class="row caption"><span>● Current &nbsp; · &nbsp; Faded dots show the last second</span><span id="time"></span></div>
+<label for="seek">People detected per frame</label>
+<svg viewBox="0 0 800 64" preserveAspectRatio="none" class="chart" aria-hidden="true"><path id="trend" fill="#277a79"/><path id="cursor" stroke="#fff" stroke-width="3"/></svg>
+<input id="seek" type="range" min="0" max="1799" value="0">
+<div class="row"><button id="play" class="primary">Play replay</button>
+<button id="reset">Restart</button><select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></div>
+</article>
+<aside>
+<article><h2>In this frame</h2><div class="stats"><div>People<b id="people"></b></div><div>Vehicles<b id="traffic"></b></div></div><p id="peaks"></p></article>
+<article><small>SMOLVLM2 &nbsp; / &nbsp; SCENE NOTES</small><h2 id="stamp"></h2><p id="note"></p>
+<div id="chapters"></div><p>Choose a timestamp to jump to that scene. AI descriptions can contain errors.</p></article>
+</aside>
+</div>
+<p>These are recorded detections in camera coordinates. Dots represent model estimates, not unique visitors or measured distances. The source video stays private.</p>
+</section>
+<article class="lab"><small>INTERACTIVE SIMULATION &nbsp; / &nbsp; SYNTHETIC DATA</small>
+<h2>Try Autopilot</h2><p>Gate A receives 8 people per second and Gate B receives 2. Each can admit 6. Autopilot redirects two new arrivals per second from A to B when A has at least 10 waiting and both gates are open.</p>
+<div class="columns"><div>
+<div class="row"><button id="advance" class="primary">Advance 5 seconds</button><button id="clear">Reset</button></div>
+<label><input type="checkbox" id="auto" checked> Autopilot</label>
+<label><input type="checkbox" id="closed"> Close gate A</label>
+<p id="decision" role="status"></p></div><div>
+<label for="a">Gate A · <span id="qa"></span></label><progress id="a" max="50"></progress>
+<label for="b">Gate B · <span id="qb"></span></label><progress id="b" max="50"></progress>
+<p id="balance"></p></div></div>
+</article>
+<footer>Guest mode runs in your browser. No uploads, live cameras or connected gate controls.</footer>
+</main></body></html>

@@ -1,0 +1,34 @@
+[
+  {
+    "captured_at": 0.0,
+    "summary": "A motorcycle is driving down a busy city street with pedestrians and cars around it."
+  },
+  {
+    "captured_at": 15.0,
+    "summary": "A busy street intersection with pedestrians and vehicles in a city with tall buildings and advertisements."
+  },
+  {
+    "captured_at": 30.0,
+    "summary": "A busy street scene with pedestrians and vehicles in a city with large buildings and advertisements."
+  },
+  {
+    "captured_at": 45.0,
+    "summary": "A motorcycle is crossing a busy intersection in a city with many pedestrians and billboards."
+  },
+  {
+    "captured_at": 60.0,
+    "summary": "A busy intersection in a city with pedestrians crossing the street and cars waiting at the traffic lights."
+  },
+  {
+    "captured_at": 75.0,
+    "summary": "A cyclist rides a bike across a busy intersection in a city with large billboards and advertisements."
+  },
+  {
+    "captured_at": 90.0,
+    "summary": "A busy intersection in a city with many people crossing the street and large advertisements on the buildings."
+  },
+  {
+    "captured_at": 105.0,
+    "summary": "A busy intersection in a city with many pedestrians and vehicles crossing the street."
+  }
+]
